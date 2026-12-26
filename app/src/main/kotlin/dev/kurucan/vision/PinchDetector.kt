@@ -1,5 +1,7 @@
 package dev.kurucan.vision
 
+import android.os.SystemClock
+
 /** Turns per-frame hand position and finger gap into pointer movement and clicks. */
 class PinchDetector(private val sink: Sink) {
     interface Sink {
@@ -19,15 +21,31 @@ class PinchDetector(private val sink: Sink) {
     private var closedFrames = 0
     private var openFrames = 0
     private var missing = 0
+    private var smoothGap = -1f
+    private var lastUpdate = 0L
 
-    /** [gap]: thumb-to-index fingertip distance / palm size, measured in 3D. */
-    fun update(tips: FloatArray, gap: Float, depth: Float, palm: Float = 0f) {
+    /** Worker-thread only; exposed for the tuning log. */
+    val smoothedGap: Float get() = smoothGap
+
+    /** [rawGap]: thumb-to-index fingertip distance / palm size, measured in 3D. */
+    fun update(tips: FloatArray, rawGap: Float, depth: Float, palm: Float = 0f) {
         missing = 0
         seen = true
+        // How far apart detections arrive: sparse frames shouldn't pay multi-frame confirmation latency.
+        val now = SystemClock.uptimeMillis()
+        val needed = if (now - lastUpdate < 100) 2 else 1
+        lastUpdate = now
+        // Smoothing kills fingertip jitter, which used to flip the pinch state on every noisy frame.
+        // Respond faster while closing than while opening: late clicks were the common complaint.
+        val prev = if (smoothGap < 0f) rawGap else smoothGap
+        smoothGap = prev + (rawGap - prev) * (if (rawGap < prev) 0.55f else 0.3f)
+        val gap = smoothGap
         sink.onHand(tips, ((FAR - gap) / (FAR - CLOSE)).coerceIn(0f, 1f), depth, palm)
+        // Waiting two frames costs ~70ms at good frame rates but doubles the delay when detections are sparse.
         if (!down) {
             closedFrames = if (gap < CLOSE) closedFrames + 1 else 0
-            if (closedFrames >= 2) {
+            // A fully closed pinch is unambiguous; one smoothed frame of it is enough to click.
+            if (closedFrames >= needed || gap < STRONG) {
                 down = true
                 openFrames = 0
                 sink.onPinchDown()
@@ -46,6 +64,7 @@ class PinchDetector(private val sink: Sink) {
 
     fun reset() {
         release()
+        smoothGap = -1f
         if (seen) sink.onHandLost()
         seen = false
     }
@@ -59,8 +78,9 @@ class PinchDetector(private val sink: Sink) {
     }
 
     private companion object {
-        const val CLOSE = 0.34f
-        const val OPEN = 0.48f
+        const val CLOSE = 0.38f
+        const val STRONG = 0.24f
+        const val OPEN = 0.52f
         const val FAR = 1.0f
     }
 }
