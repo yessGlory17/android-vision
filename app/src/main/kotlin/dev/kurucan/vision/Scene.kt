@@ -788,7 +788,9 @@ class Scene(
             val dx = tipTarget[i] - tips[i]
             val dy = tipTarget[i + 1] - tips[i + 1]
             // Damp jitter when slow, don't lag when fast.
-            val k = 1f - exp(-dt * (9f + 130f * hypot(dx, dy)))
+            var k = 1f - exp(-dt * (9f + 130f * hypot(dx, dy)))
+            // Sub-0.2 deg wobble is model noise, not intent: crawl toward it instead of following.
+            if (hypot(dx, dy) < 0.0035f) k *= 0.35f
             tips[i] += dx * k
             tips[i + 1] += dy * k
         }
