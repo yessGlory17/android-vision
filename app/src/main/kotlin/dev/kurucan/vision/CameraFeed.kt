@@ -269,7 +269,11 @@ class CameraFeed(
     private fun stats(gap: Float?) {
         val now = SystemClock.uptimeMillis()
         if (now - statSince < 1000) return
-        Log.i("Vision", "hand: frames=$statFrames seen=$statHands gap=${gap?.let { "%.2f".format(it) } ?: "-"} palm=${"%.2f".format(lastPalm)}")
+        Log.i(
+            "Vision",
+            "hand: frames=$statFrames seen=$statHands gap=${gap?.let { "%.2f".format(it) } ?: "-"}" +
+                " smooth=${"%.2f".format(pinch.smoothedGap)} palm=${"%.2f".format(lastPalm)}",
+        )
         statSince = now
         statFrames = 0
         statHands = 0
@@ -284,8 +288,8 @@ class CameraFeed(
                 .setNumHands(1)
                 .setMinHandDetectionConfidence(0.4f)
                 // Confidence drops when fingers touch; don't drop the hand right away.
-                .setMinHandPresenceConfidence(0.35f)
-                .setMinTrackingConfidence(0.35f)
+                .setMinHandPresenceConfidence(0.3f)
+                .setMinTrackingConfidence(0.3f)
                 .build(),
         )
         return try {
