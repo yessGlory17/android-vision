@@ -258,7 +258,11 @@ class Environment(private val drawQuad: () -> Unit) {
         return false
     }
 
-    fun uploadCamera(bitmap: Bitmap) {
+    var cameraLens = CameraProjection.FALLBACK.forImage(4, 3, 0)
+        private set
+
+    fun uploadCamera(bitmap: Bitmap, lens: FloatArray) {
+        cameraLens = lens.copyOf()
         val size = bitmap.width to bitmap.height
         if (cameraTex == 0 || size != cameraSize) {
             if (cameraTex != 0) Gl.delete(cameraTex)
@@ -281,7 +285,7 @@ class Environment(private val drawQuad: () -> Unit) {
         glUniform4fv(sky["uTan"], 1, tan, 0)
         glUniform1f(sky["uFade"], shade)
         glUniform1i(sky["uCamera"], if (isCamera) 1 else if (realWorld) 2 else 0)
-        glUniform2f(sky["uCamTan"], CAM_TAN_X, CAM_TAN_Y)
+        glUniform4fv(sky["uCamLens"], 1, cameraLens, 0)
         drawQuad()
         glEnable(GL_BLEND)
         if (shown != CAMERA) return
@@ -317,9 +321,6 @@ class Environment(private val drawQuad: () -> Unit) {
 
     companion object {
         const val CAMERA = 3
-        /** Poco F5 main camera: 6.49 x 4.87 mm sensor, 4.68 mm focal length. */
-        const val CAM_TAN_X = 0.694f
-        const val CAM_TAN_Y = 0.521f
         private const val PANO_W = 4096
         private const val PANO_H = 2048
         private const val TILE = 512

@@ -1099,7 +1099,7 @@ class Scene(
             glUniform1i(program["uTex"], 1)
             glUniform1i(program["uEnv"], 0)
             glUniform1i(program["uCamera"], if (environment.isCamera) 1 else 0)
-            glUniform2f(program["uCamTan"], Environment.CAM_TAN_X, Environment.CAM_TAN_Y)
+            glUniform4fv(program["uCamLens"], 1, environment.cameraLens, 0)
             glUniform1f(program["uFade"], environment.fade)
         }
         if (wallAlpha > 0.02f) drawWalls(viewProj)

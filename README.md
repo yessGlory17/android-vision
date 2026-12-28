@@ -62,6 +62,10 @@ If your hand isn't visible, the headset button or the volume keys work too: **vo
 
 Requirements: Android 13+, a phone with ARCore support, and any VR headset that fits the phone.
 
+### Wider hand coverage
+
+**Prefer ultra-wide camera** is enabled on the start screen. Vision selects a wider rear lens when the phone exposes one, and uses its sensor and focal-length metadata to approximate hand rays and the camera view. With room scanning enabled, selection is limited to ARCore-compatible lenses. If the main camera is the only compatible lens, turn off **Scan the room on entry** to try the ultra-wide lens through CameraX instead; positional tracking and room scanning are then unavailable. CameraX also checks physical lenses behind logical cameras and falls back to the main camera if binding fails. A message reports the selected mode. Lens availability and edge accuracy must be checked on the phone; a wider view makes distant hands smaller in the image.
+
 ## Limitations
 
 - Protected content (Netflix, most banking apps) shows up black in windows.

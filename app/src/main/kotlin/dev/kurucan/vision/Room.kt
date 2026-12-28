@@ -32,6 +32,9 @@ class Room(private val context: Context) {
     class WallHit(val distance: Float, val normal: FloatArray, val vertical: Boolean)
 
     private var session: Session? = null
+    private var defaultCameraConfig: CameraConfig? = null
+    var widerCamera = false
+        private set
     @Volatile private var running = false
     val active get() = running
 
@@ -93,32 +96,62 @@ class Room(private val context: Context) {
     private val scenePose = FloatArray(16)
 
     /** Called in the background; false if unsupported. */
-    fun open(): Boolean = try {
+    fun open(preferWide: Boolean = true): Boolean = try {
         if (ArCoreApk.getInstance().checkAvailability(context) != ArCoreApk.Availability.SUPPORTED_INSTALLED) {
             Log.w(TAG, "ARCore unavailable: ${ArCoreApk.getInstance().checkAvailability(context)}")
             false
         } else {
             val s = Session(context)
-            val configs = s.getSupportedCameraConfigs(CameraConfigFilter(s).setFacingDirection(CameraConfig.FacingDirection.BACK))
-            // Small CPU image for hand tracking, the widest and sharpest texture for the real world.
-            Log.i(TAG, "configs: " + configs.joinToString { "${it.textureSize}/${it.imageSize}/${it.fpsRange}" })
-            configs.minWithOrNull(
-                compareBy<CameraConfig>({ abs(it.textureSize.width * 3 - it.textureSize.height * 4) > 8 }, { it.textureSize.height < 1000 }, { abs(it.imageSize.height - 480) })
-                    .thenByDescending { it.textureSize.width },
-            )?.let {
-                s.cameraConfig = it
-                Log.i(TAG, "camera: texture=${it.textureSize} image=${it.imageSize}")
-            }
-            s.configure(
-                Config(s).apply {
+            try {
+                val defaultCamera = s.cameraConfig
+                defaultCameraConfig = defaultCamera
+                val configs = s.getSupportedCameraConfigs(CameraConfigFilter(s).setFacingDirection(CameraConfig.FacingDirection.BACK))
+                val lenses = CameraLenses(context)
+                val mainCoverage = lenses.projection(s.cameraConfig.cameraId)?.coverage
+                val widest = if (preferWide && mainCoverage != null) configs.maxByOrNull {
+                    lenses.projection(it.cameraId)?.coverage ?: mainCoverage
+                }?.takeIf { (lenses.projection(it.cameraId)?.coverage ?: 0f) > mainCoverage * 1.05f } else null
+                val candidates = if (widest != null) configs.filter { it.cameraId == widest.cameraId } else
+                    configs.filter { it.cameraId == s.cameraConfig.cameraId }
+                // Resolution and aspect ratio choose the stream; only the camera ID chooses a different lens.
+                Log.i(TAG, "configs: " + configs.joinToString { "id=${it.cameraId} ${it.textureSize}/${it.imageSize}/${it.fpsRange}" })
+                candidates.minWithOrNull(
+                    compareBy<CameraConfig>({ abs(it.textureSize.width * 3 - it.textureSize.height * 4) > 8 }, { it.textureSize.height < 1000 }, { abs(it.imageSize.height - 480) })
+                        .thenByDescending { it.textureSize.width },
+                )?.let {
+                    try {
+                        s.cameraConfig = it
+                        widerCamera = widest != null
+                    } catch (e: Exception) {
+                        if (widest == null) throw e
+                        Log.w(TAG, "ARCore wider lens rejected, using main camera", e)
+                        s.cameraConfig = defaultCamera
+                        widerCamera = false
+                    }
+                    val selected = s.cameraConfig
+                    Log.i(TAG, "camera: id=${selected.cameraId} wider=$widerCamera texture=${selected.textureSize} image=${selected.imageSize}")
+                }
+                val trackingConfig = Config(s).apply {
                     updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
                     planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
                     lightEstimationMode = Config.LightEstimationMode.DISABLED
                     focusMode = Config.FocusMode.AUTO
-                },
-            )
-            session = s
-            true
+                }
+                try {
+                    s.configure(trackingConfig)
+                } catch (e: Exception) {
+                    if (!widerCamera) throw e
+                    Log.w(TAG, "ARCore wider lens configuration failed, using main camera", e)
+                    s.cameraConfig = defaultCamera
+                    widerCamera = false
+                    s.configure(trackingConfig)
+                }
+                session = s
+                true
+            } catch (e: Exception) {
+                s.close()
+                throw e
+            }
         }
     } catch (e: Throwable) {
         Log.e(TAG, "could not open ARCore", e)
@@ -129,7 +162,17 @@ class Room(private val context: Context) {
         val s = session ?: return false
         if (running) return true
         return try {
-            s.resume()
+            try {
+                s.resume()
+            } catch (e: Exception) {
+                val fallback = defaultCameraConfig
+                if (!widerCamera || fallback == null) throw e
+                Log.w(TAG, "ARCore wider lens could not start, using main camera", e)
+                s.cameraConfig = fallback
+                widerCamera = false
+                s.configure(s.config)
+                s.resume()
+            }
             running = true
             lastFrameAt = android.os.SystemClock.uptimeMillis()
             // After a restart, allow some time to regain tracking.

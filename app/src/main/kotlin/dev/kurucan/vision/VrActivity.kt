@@ -119,11 +119,15 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         if (prefs.room && cameraAllowed()) {
             roomPending = true
             io.execute {
-                val ok = room.open()
+                val ok = room.open(prefs.wideCamera)
                 runOnUiThread {
                     roomPending = false
                     roomOpened = ok
                     if (!ok) post { it.toast("Room scanning isn't available on this phone") }
+                    else if (prefs.hands && prefs.wideCamera) post {
+                        it.toast(if (room.widerCamera) "Wider camera selected for hands and room tracking" else
+                            "Room tracking uses the main camera. Turn off room scanning to try ultra-wide hands.")
+                    }
                     applyCamera()
                 }
             }
@@ -455,7 +459,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             statSince = now
         }
 
-        if (!room.active && prefs.environment == Environment.CAMERA) synchronized(camera.lock) { camera.frame?.let(s.environment::uploadCamera) }
+        if (!room.active && prefs.environment == Environment.CAMERA) synchronized(camera.lock) {
+            camera.frame?.let { s.environment.uploadCamera(it, camera.lens) }
+        }
         if (stereo || room.active) head.read(headM, rotation)
         motion = max(head.turnRate, motion - dt * 2.5f)
         if (room.active && room.stalledFor > STALL_MS) recoverRoom(s)
