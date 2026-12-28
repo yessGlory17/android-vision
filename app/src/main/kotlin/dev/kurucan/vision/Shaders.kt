@@ -15,12 +15,12 @@ vec2 equirect(vec3 d){ return vec2(atan(d.x, -d.z)/(2.0*PI)+0.5, asin(clamp(d.y,
     const val SKY_F = """#version 300 es
 precision highp float;
 in vec2 vP; out vec4 o;
-uniform sampler2D uEnv; uniform mat4 uHead; uniform vec4 uTan; uniform float uFade; uniform int uCamera; uniform vec2 uCamTan;
+uniform sampler2D uEnv; uniform mat4 uHead; uniform vec4 uTan; uniform float uFade; uniform int uCamera; uniform vec4 uCamLens;
 $EQUIRECT
 void main(){
   vec2 t = mix(uTan.xy, uTan.zw, vP*0.5+0.5);
   if(uCamera==1){
-    vec2 uv = t/uCamTan*0.5+0.5;
+    vec2 uv = t*uCamLens.xy+vec2(uCamLens.z,1.0-uCamLens.w);
     vec2 e = smoothstep(vec2(0.0), vec2(0.04), uv)*smoothstep(vec2(0.0), vec2(0.04), 1.0-uv);
     o = vec4(textureLod(uEnv, vec2(uv.x,1.0-uv.y), 0.0).rgb*e.x*e.y*uFade, 1.0);
   } else {
@@ -124,12 +124,12 @@ in vec2 vP; in vec2 vUv; in vec3 vW; out vec4 o;
 uniform int uMode; uniform vec2 uSize; uniform float uRadius, uAlpha, uHover, uParam, uPad, uFade;
 uniform vec4 uColor; uniform vec2 uHit; uniform mat4 uTexM;
 uniform ${if (external) "samplerExternalOES" else "sampler2D"} uTex;
-uniform sampler2D uEnv; uniform int uCamera; uniform vec2 uCamTan; uniform mat4 uHeadInv;
+uniform sampler2D uEnv; uniform int uCamera; uniform vec4 uCamLens; uniform mat4 uHeadInv;
 $EQUIRECT
 float box(vec2 p, vec2 b, float r){ vec2 q=abs(p)-b+r; return length(max(q,0.0))+min(max(q.x,q.y),0.0)-r; }
 vec3 blurred(vec3 w){
   if(uCamera==1){
-    vec3 v = mat3(uHeadInv)*w; vec2 uv = clamp(v.xy/max(-v.z,0.01)/uCamTan*0.5+0.5, 0.0, 1.0);
+    vec3 v = mat3(uHeadInv)*w; vec2 uv = clamp(v.xy/max(-v.z,0.01)*uCamLens.xy+vec2(uCamLens.z,1.0-uCamLens.w), 0.0, 1.0);
     return textureLod(uEnv, vec2(uv.x,1.0-uv.y), 5.5).rgb;
   }
   vec4 e = textureLod(uEnv, equirect(normalize(w)), 6.0); return e.rgb/max(e.a,0.05);

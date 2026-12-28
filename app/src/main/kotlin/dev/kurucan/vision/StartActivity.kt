@@ -106,6 +106,8 @@ class StartActivity : ComponentActivity() {
                     cameraPermission.launch(Manifest.permission.CAMERA)
                 else prefs.hands = it
             })
+            addView(toggle("Prefer ultra-wide camera", prefs.wideCamera) { prefs.wideCamera = it })
+            addView(label("Wider coverage helps keep your hand in view. If unavailable with room scanning, turn off “Scan the room on entry” to try it without positional tracking. The main camera is used if the phone doesn't expose a wider lens.", 15f, 400, 0.8f).apply { setPadding(0, dp(6), 0, 0) })
         }
 
         card {

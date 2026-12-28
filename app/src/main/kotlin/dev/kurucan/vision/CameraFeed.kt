@@ -9,7 +9,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import androidx.activity.ComponentActivity
-import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraInfo
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
@@ -44,10 +44,17 @@ class CameraFeed(
     private var passthrough = false
     private var hands = false
     private var analysis: ImageAnalysis? = null
+    private var observedCamera: CameraInfo? = null
+    private val lenses = CameraLenses(activity)
+    private val preferWide = Prefs(activity).wideCamera
+    private var selectionReported = false
 
     val lock = Any()
     /** Read under [lock]. */
     var frame: Bitmap? = null
+        private set
+    /** Read together with [frame] under [lock]. */
+    var lens = CameraProjection.FALLBACK.forImage(4, 3, 0)
         private set
 
     // Worker thread only.
@@ -67,6 +74,8 @@ class CameraFeed(
         this.passthrough = passthrough
         this.hands = hands
         if (!passthrough && !hands) {
+            observedCamera?.cameraState?.removeObservers(activity)
+            analysis?.clearAnalyzer()
             provider?.unbindAll()
             worker.execute { pinch.reset() }
             return
@@ -89,6 +98,7 @@ class CameraFeed(
     }
 
     fun close() {
+        observedCamera?.cameraState?.removeObservers(activity)
         provider?.unbindAll()
         worker.execute {
             landmarker?.close()
@@ -97,10 +107,12 @@ class CameraFeed(
         worker.shutdown()
     }
 
-    private fun bind() {
+    private fun bind(useDefault: Boolean = false) {
         val p = provider ?: return
         val passthrough = passthrough
         val hands = hands
+        observedCamera?.cameraState?.removeObservers(activity)
+        analysis?.clearAnalyzer()
         p.unbindAll()
         if (!passthrough && !hands) return
         val size = if (passthrough) Size(1280, 960) else Size(640, 480)
@@ -117,28 +129,56 @@ class CameraFeed(
             .setTargetRotation(activity.display.rotation)
             .build()
         this.analysis = analysis
+        val choice = lenses.choose(p, preferWide && !useDefault)
         analysis.setAnalyzer(worker) { image ->
             image.use {
-                store(it)
+                val projection = choice.projection.forImage(it.width, it.height, it.imageInfo.rotationDegrees)
+                store(it, projection)
                 if (passthrough) onFrame()
                 if (hands && due()) frame?.let { f ->
                     detect(f) { x, y, out, i ->
-                        out[i] = (x * 2 - 1) * Environment.CAM_TAN_X
-                        out[i + 1] = (1 - y * 2) * Environment.CAM_TAN_Y
+                        out[i] = (x - projection[2]) / projection[0]
+                        out[i + 1] = (projection[3] - y) / projection[1]
                     }
                 }
             }
         }
-        p.bindToLifecycle(activity, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+        try {
+            val camera = p.bindToLifecycle(activity, choice.selector, analysis)
+            observedCamera = camera.cameraInfo
+            camera.cameraInfo.cameraState.observe(activity) { state ->
+                if (state.error != null && choice.wider && this.analysis === analysis) {
+                    Log.w("Vision", "Wider lens failed to open: ${state.error}")
+                    // Retry only once, with the default camera; never leave hands without a feed.
+                    analysis.clearAnalyzer()
+                    runCatching { bind(useDefault = true) }.onFailure {
+                        Log.e("Vision", "main camera fallback", it)
+                        onError("Couldn't open the camera")
+                    }
+                    onError("Ultra-wide unavailable; using the main camera")
+                }
+            }
+            if (preferWide && !selectionReported) {
+                selectionReported = true
+                onError(if (choice.wider) "Wider camera selected for hand tracking" else "No wider camera exposed; using the main camera")
+            }
+        } catch (e: Exception) {
+            if (!choice.wider) throw e
+            Log.w("Vision", "Wider lens rejected, trying main camera", e)
+            analysis.clearAnalyzer()
+            bind(useDefault = true)
+            onError("Ultra-wide unavailable; using the main camera")
+        }
     }
 
-    private fun store(image: ImageProxy) {
+    private fun store(image: ImageProxy, projection: FloatArray) {
         val source = image.toBitmap()
         val rotation = image.imageInfo.rotationDegrees
         val sideways = rotation % 180 != 0
         val w = if (sideways) source.height else source.width
         val h = if (sideways) source.width else source.height
         synchronized(lock) {
+            lens = projection
             val target = frame?.takeIf { it.width == w && it.height == h }
                 ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { frame = it }
             val m = Matrix().apply {
@@ -207,9 +247,13 @@ class CameraFeed(
         lastDetect = now
         if (handsFailed) return
         // An already small image is passed as is, keeping its aspect ratio.
-        val target = if (source.width <= DETECT_W) source else
-            (small ?: Bitmap.createBitmap(DETECT_W, DETECT_H, Bitmap.Config.ARGB_8888).also { small = it }).also {
-                Canvas(it).drawBitmap(source, null, Rect(0, 0, DETECT_W, DETECT_H), paint)
+        val scale = minOf(1f, DETECT_W.toFloat() / maxOf(source.width, source.height))
+        val width = (source.width * scale).toInt().coerceAtLeast(1)
+        val height = (source.height * scale).toInt().coerceAtLeast(1)
+        val target = if (scale == 1f) source else
+            (small?.takeIf { it.width == width && it.height == height }
+                ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { small = it }).also {
+                Canvas(it).drawBitmap(source, null, Rect(0, 0, width, height), paint)
             }
         try {
             val detector = landmarker ?: create().also { landmarker = it }
@@ -298,7 +342,6 @@ class CameraFeed(
 
     private companion object {
         const val DETECT_W = 640
-        const val DETECT_H = 480
         val TIPS = intArrayOf(4, 8, 12, 16, 20)
         val PALM = listOf(0 to 5, 0 to 17, 5 to 17, 0 to 9)
     }
