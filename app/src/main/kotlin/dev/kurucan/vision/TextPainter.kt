@@ -12,7 +12,7 @@ import kotlin.math.ceil
 
 class Tex(val id: Int, val width: Int, val height: Int)
 
-enum class Glyph { APPS, ENVIRONMENT, SETTINGS, EXIT, CLOSE, BACK, ROTATE, MINUS, PLUS, NEAR, FAR, CORNER, CINEMA, ARRANGE, RECENTER, IMMERSE }
+enum class Glyph { APPS, ENVIRONMENT, SETTINGS, EXIT, CLOSE, BACK, ROTATE, MINUS, PLUS, NEAR, FAR, CORNER, CINEMA, ARRANGE, RECENTER, IMMERSE, MIC, ASSISTANT, NEXT, SPEAKER, SILENCE, WAKE }
 
 /** Renders text and icons into textures; the same text is never rendered twice. */
 class TextPainter(context: Context) {
@@ -106,6 +106,33 @@ class TextPainter(context: Context) {
             Glyph.IMMERSE -> {
                 c.drawCircle(48f, 48f, 32f, line)
                 c.drawArc(android.graphics.RectF(22f, 22f, 74f, 74f), 90f, 180f, true, fill)
+            }
+            Glyph.NEXT -> c.drawPath(Path().apply { moveTo(40f, 26f); lineTo(62f, 48f); lineTo(40f, 70f) }, line)
+            Glyph.ASSISTANT -> {
+                c.drawPath(Path().apply { moveTo(48f, 10f); lineTo(58f, 36f); lineTo(84f, 48f); lineTo(58f, 60f); lineTo(48f, 86f); lineTo(38f, 60f); lineTo(12f, 48f); lineTo(38f, 36f); close() }, line)
+            }
+            Glyph.SPEAKER, Glyph.SILENCE -> {
+                c.drawPath(Path().apply { moveTo(14f, 36f); lineTo(30f, 36f); lineTo(48f, 20f); lineTo(48f, 76f); lineTo(30f, 60f); lineTo(14f, 60f); close() }, line)
+                if (glyph == Glyph.SPEAKER) {
+                    c.drawArc(42f, 29f, 72f, 67f, -65f, 130f, false, line)
+                    c.drawArc(37f, 15f, 88f, 81f, -65f, 130f, false, line)
+                } else {
+                    c.drawLine(62f, 35f, 82f, 61f, line)
+                    c.drawLine(82f, 35f, 62f, 61f, line)
+                }
+            }
+            Glyph.WAKE -> {
+                c.drawCircle(48f, 48f, 7f, fill)
+                for (r in listOf(18f, 32f)) {
+                    c.drawArc(48f-r, 48f-r, 48f+r, 48f+r, -55f, 110f, false, line)
+                    c.drawArc(48f-r, 48f-r, 48f+r, 48f+r, 125f, 110f, false, line)
+                }
+            }
+            Glyph.MIC -> {
+                c.drawRoundRect(36f, 12f, 60f, 58f, 12f, 12f, fill)
+                c.drawArc(23f, 26f, 73f, 75f, 0f, 180f, false, line)
+                c.drawLine(48f, 75f, 48f, 85f, line)
+                c.drawLine(35f, 85f, 61f, 85f, line)
             }
             Glyph.PLUS -> { c.drawLine(28f, 48f, 68f, 48f, line); c.drawLine(48f, 28f, 48f, 68f, line) }
         }

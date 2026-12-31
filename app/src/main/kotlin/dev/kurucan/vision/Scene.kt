@@ -40,9 +40,13 @@ class Scene(
         fun reconnect()
         fun volume(step: Int): String
         fun exit()
+        fun requestVoice()
+        fun toggleWake()
+        fun replayAssistant()
+        fun silenceAssistant()
     }
 
-    private enum class Tab { APPS, ENVIRONMENTS, SETTINGS }
+    private enum class Tab { APPS, ENVIRONMENTS, SETTINGS, ASSISTANT }
 
     private val quad = Program(Shaders.QUAD_V, Shaders.quadF(false))
     private val quadExternal = Program(Shaders.QUAD_V, Shaders.quadF(true))
@@ -53,6 +57,9 @@ class Scene(
     private val home = Panel(dist = 2f)
     private val tabs = Panel(yaw = 29f, dist = 2f)
     private val status = Panel(pitch = 19.5f, dist = 2f)
+    private val dock = Panel(pitch = -31f, dist = 1.65f)
+    private var dockDirty = true
+    private var dockQuick = false
     private val toast = Panel(pitch = -17f, dist = 1.5f)
     private val scan = Panel(pitch = -11f, dist = 1.6f)
     /** Small menu that opens above the hand when the palm faces the user. */
@@ -72,10 +79,15 @@ class Scene(
     private var toastUntil = 0L
     private var apps: List<AppEntry> = emptyList()
     private var tab = Tab.APPS
+    private var assistantText = "Diga: pergunte à IA, seguido da sua pergunta."
+    private var assistantPage = 0
+    private var assistantQuestion = ""
     private var page = 0
     private var pageAnim = 0f
     private var pageCount = 1
     private var statusText = ""
+    private var voiceStatus = ""
+    private var wakeArmed = false
     private val thumbnails = IntArray(3)
 
     private val windows = ArrayList<AppWindow>()
@@ -140,6 +152,7 @@ class Scene(
 
     fun setApps(list: List<AppEntry>) {
         apps = list
+        dockDirty = true
         buildHome()
     }
 
@@ -155,7 +168,7 @@ class Scene(
 
     private fun button(panel: Panel, glyph: Glyph, x: Float, y: Float, size: Float, selected: Boolean = false, glass: Boolean = false, action: () -> Unit) {
         val base = if (glass) Element(x, y, size, size, Shaders.GLASS).apply { color = floatArrayOf(0f, 0f, 0f, 0f) }
-        else Element(x, y, size, size, Shaders.SOLID).apply { color = floatArrayOf(1f, 1f, 1f, if (selected) 0.28f else 0f) }
+        else Element(x, y, size, size, Shaders.SOLID).apply { color = floatArrayOf(0.25f, 0.75f, 0.95f, if (selected) 0.38f else 0f) }
         base.radius = size / 2
         base.onClick = action
         panel.add(base)
@@ -163,11 +176,14 @@ class Scene(
     }
 
     private fun buildTabs(): Unit = tabs.rebuild {
-        tabs.add(Element(0f, 0f, 0.19f, 0.72f, Shaders.GLASS).apply { radius = 0.095f; color = floatArrayOf(0f, 0f, 0f, 0f) })
-        button(tabs, Glyph.APPS, 0f, 0.255f, 0.15f, tab == Tab.APPS) { show(Tab.APPS) }
-        button(tabs, Glyph.ENVIRONMENT, 0f, 0.085f, 0.15f, tab == Tab.ENVIRONMENTS) { show(Tab.ENVIRONMENTS) }
-        button(tabs, Glyph.SETTINGS, 0f, -0.085f, 0.15f, tab == Tab.SETTINGS) { show(Tab.SETTINGS) }
-        button(tabs, Glyph.EXIT, 0f, -0.255f, 0.15f) { host.exit() }
+        tabs.add(Element(0f, 0f, 0.19f, 1.23f, Shaders.GLASS).apply { radius = 0.095f; color = floatArrayOf(0f, 0f, 0f, 0f) })
+        button(tabs, Glyph.APPS, 0f, 0.51f, 0.15f, tab == Tab.APPS) { show(Tab.APPS) }
+        button(tabs, Glyph.ENVIRONMENT, 0f, 0.34f, 0.15f, tab == Tab.ENVIRONMENTS) { show(Tab.ENVIRONMENTS) }
+        button(tabs, Glyph.SETTINGS, 0f, 0.17f, 0.15f, tab == Tab.SETTINGS) { show(Tab.SETTINGS) }
+        button(tabs, Glyph.ASSISTANT, 0f, 0f, 0.15f, tab == Tab.ASSISTANT) { show(Tab.ASSISTANT) }
+        button(tabs, Glyph.MIC, 0f, -0.17f, 0.15f) { host.requestVoice() }
+        button(tabs, Glyph.WAKE, 0f, -0.34f, 0.15f, wakeArmed) { host.toggleWake() }
+        button(tabs, Glyph.EXIT, 0f, -0.51f, 0.15f) { host.exit() }
     }
 
     private fun show(next: Tab) {
@@ -178,17 +194,173 @@ class Scene(
         buildHome()
     }
 
+    fun voiceCommand(raw: String) {
+        if (scanning) { toast("Conclua o mapeamento primeiro"); return }
+        val command = VoiceCommand.parse(raw)
+        fun withWindow(action: (AppWindow) -> Unit) {
+            val win = focused
+            if (win == null || win.closed) toast("Abra um aplicativo primeiro")
+            else { setHome(false); action(win) }
+        }
+        fun selectEnvironment(id: Int) {
+            prefs.environment = id
+            environment.select(id)
+            if (id != Environment.CAMERA) { immersion = 0; environment.immersion = 0f }
+            host.settingsChanged()
+            if (homeVisible) buildHome()
+            toast("Ambiente alterado")
+        }
+        when (command.kind) {
+            VoiceCommand.Kind.OPEN -> {
+                val name = VoiceCommand.appName(command.argument)
+                val exact = apps.filter { VoiceCommand.normalize(it.label) == name }
+                val candidates = if (exact.isNotEmpty()) exact else apps.filter { VoiceCommand.normalize(it.label).startsWith(name) }
+                if (candidates.size == 1) open(candidates.first())
+                else toast(if (candidates.isEmpty()) "Aplicativo não encontrado: $name" else "Mais de um aplicativo. Diga o nome completo.")
+            }
+            VoiceCommand.Kind.HOME -> { setHome(true); show(Tab.APPS) }
+            VoiceCommand.Kind.SETTINGS -> { setHome(true); show(Tab.SETTINGS) }
+            VoiceCommand.Kind.ENVIRONMENTS -> { setHome(true); show(Tab.ENVIRONMENTS) }
+            VoiceCommand.Kind.GATHER -> if (windows.isEmpty()) toast("Nenhuma janela aberta") else gather()
+            VoiceCommand.Kind.RECENTER -> host.recenter()
+            VoiceCommand.Kind.BACK -> if (focused != null && !homeVisible) onBack() else { setHome(true); show(Tab.APPS) }
+            VoiceCommand.Kind.CINEMA -> withWindow { toggleCinema(it) }
+            VoiceCommand.Kind.CINEMA_ON -> withWindow { if (cinema !== it) toggleCinema(it) }
+            VoiceCommand.Kind.CINEMA_OFF -> { exitCinema(true); toast("Modo cinema desativado") }
+            VoiceCommand.Kind.VOLUME_UP -> toast("Volume: " + host.volume(1))
+            VoiceCommand.Kind.VOLUME_DOWN -> toast("Volume: " + host.volume(-1))
+            VoiceCommand.Kind.NEXT -> if (tab == Tab.APPS && homeVisible) goTo(page + 1) else toast("Abra o launcher primeiro")
+            VoiceCommand.Kind.PREVIOUS -> if (tab == Tab.APPS && homeVisible) goTo(page - 1) else toast("Abra o launcher primeiro")
+            VoiceCommand.Kind.BIGGER -> withWindow { exitCinema(true); resize(it, 0.12f); toast("Janela ampliada") }
+            VoiceCommand.Kind.SMALLER -> withWindow { exitCinema(true); resize(it, -0.12f); toast("Janela reduzida") }
+            VoiceCommand.Kind.NEARER -> withWindow { exitCinema(true); push(it, 1 / 1.4f) }
+            VoiceCommand.Kind.FARTHER -> withWindow { exitCinema(true); push(it, 1.4f) }
+            VoiceCommand.Kind.ENVIRONMENT -> {
+                val id = listOf("lago", "lua", "dunas", "mundo real").indexOf(command.argument)
+                if (id in 0..3) selectEnvironment(id) else toast("Ambiente não reconhecido")
+            }
+            VoiceCommand.Kind.HELP -> toast("Diga: abrir Chrome, aumentar janela, reunir ou ajustes")
+            VoiceCommand.Kind.UNKNOWN -> toast("Comando não reconhecido. Diga: ajuda")
+        }
+    }
+
+    /** Dock lives on its own panel so apps remain visible while using quick controls. */
+    private fun buildDock(): Unit = dock.rebuild {
+        val running = windows.map { it.app.component }
+        val items = DesktopDock.select(apps.map { it.component }, running)
+            .mapNotNull { component -> apps.firstOrNull { it.component == component } ?: windows.firstOrNull { it.app.component == component }?.app }
+        val step = 0.19f
+        val total = items.size + 3
+        val w = total * step + 0.08f
+        dock.add(Element(0f, 0f, w, 0.23f, Shaders.GLASS).apply {
+            radius = 0.09f; color = floatArrayOf(0.015f, 0.05f, 0.08f, 0.42f)
+        })
+        fun x(i: Int) = (i - (total - 1) / 2f) * step
+        button(dock, Glyph.APPS, x(0), 0.025f, 0.14f, glass = true) { setHome(true) }
+        label(dock, "Apps", x(0), -0.075f, 0.032f, 600).z = 0.008f
+        items.forEachIndexed { i, app ->
+            val px = x(i + 1)
+            val win = windows.firstOrNull { it.app.component == app.component }
+            if (app.backTex == 0) {
+                app.backTex = Gl.texture(app.back)
+                app.frontTex = Gl.texture(app.front)
+            }
+            dock.add(Element(px, 0.027f, 0.152f, 0.152f, Shaders.SOLID).apply {
+                radius = 0.042f
+                color = if (win != null && win === focused) floatArrayOf(0.28f, 0.79f, 1f, 0.7f)
+                else floatArrayOf(1f, 1f, 1f, 0.08f)
+                onClick = {
+                    if (win != null && !win.closed) { focus(win); toast("Foco: " + app.label) }
+                    else open(app)
+                }
+            })
+            dock.add(Element(px, 0.027f, 0.118f, 0.118f, Shaders.IMAGE).apply {
+                radius = 0.033f; tex = app.backTex; front = app.frontTex; z = 0.006f
+            })
+            if (win != null) dock.add(Element(px, -0.067f, if (win === focused) 0.048f else 0.024f, 0.011f, Shaders.SOLID).apply {
+                radius = 0.0055f; color = floatArrayOf(0.47f, 0.88f, 1f, 1f); z = 0.008f
+            })
+            else label(dock, app.label, px, -0.078f, 0.029f, 500, 5f).z = 0.008f
+        }
+        button(dock, Glyph.MIC, x(total - 2), 0.025f, 0.14f, glass = true) { host.requestVoice() }
+        label(dock, "Voz", x(total - 2), -0.075f, 0.032f, 600).z = 0.008f
+        button(dock, Glyph.SETTINGS, x(total - 1), 0.025f, 0.14f, selected = dockQuick) { dockQuick = !dockQuick; dockDirty = true }
+        label(dock, "Atalhos", x(total - 1), -0.075f, 0.032f, 600).z = 0.008f
+        if (dockQuick) {
+            val actions = listOf(
+                Triple(Glyph.ARRANGE, "Reunir") { gather() },
+                Triple(Glyph.RECENTER, "Centro") { host.recenter() },
+                Triple(Glyph.MINUS, "Vol -") { toast("Volume: " + host.volume(-1)) },
+                Triple(Glyph.PLUS, "Vol +") { toast("Volume: " + host.volume(1)) },
+                Triple(Glyph.WAKE, "Ei Link") { host.toggleWake() }
+            )
+            dock.add(Element(0f, -0.25f, 1.02f, 0.23f, Shaders.GLASS).apply {
+                radius = 0.07f; color = floatArrayOf(0.015f, 0.05f, 0.08f, 0.42f)
+            })
+            actions.forEachIndexed { i, item ->
+                val px = (i - 2) * 0.19f
+                button(dock, item.first, px, -0.225f, 0.13f, selected = item.first == Glyph.WAKE && wakeArmed) { item.third() }
+                label(dock, item.second, px, -0.32f, 0.028f, 600).z = 0.008f
+            }
+        }
+    }
+
     private fun buildHome(): Unit = home.rebuild {
+        val title = when (tab) {
+            Tab.APPS -> "Aplicativos"
+            Tab.ENVIRONMENTS -> "Ambientes"
+            Tab.SETTINGS -> "Ajustes"
+            Tab.ASSISTANT -> "Link Assistant"
+        }
+        // Settings already occupy the full vertical panel; keep the header clear of its controls.
+        if (tab != Tab.SETTINGS) {
+            label(home, "COSMODEX  /  " + title, 0f, 0.57f, 0.046f, 650, 25f, alpha = 0.92f)
+        }
         when (tab) {
             Tab.APPS -> buildApps()
             Tab.ENVIRONMENTS -> buildEnvironments()
             Tab.SETTINGS -> buildSettings()
+            Tab.ASSISTANT -> buildAssistant()
         }
+    }
+
+    fun showAssistant(question: String, answer: String, openPanel: Boolean = true) {
+        assistantQuestion = question.take(240)
+        assistantText = answer.take(2400)
+        assistantPage = 0
+        if (openPanel) {
+            setHome(true)
+            show(Tab.ASSISTANT)
+        } else if (homeVisible && tab == Tab.ASSISTANT) buildHome()
+        else toast("Resposta disponível no Link Assistant")
+    }
+
+    private fun buildAssistant() {
+        val lines = AssistantQuestion.wrap(assistantText, 36)
+        val pages = lines.chunked(7)
+        assistantPage = assistantPage.coerceIn(0, pages.lastIndex)
+        home.add(Element(0f, -0.03f, 1.40f, 1.02f, Shaders.GLASS).apply {
+            radius = 0.07f; color = floatArrayOf(0.02f, 0.12f, 0.18f, 0.25f)
+        })
+        label(home, if (assistantQuestion.isBlank()) "Perguntas e respostas" else assistantQuestion, -0.60f, 0.38f, 0.041f, 650, 25f, align = -1f).z = 0.01f
+        pages[assistantPage].forEachIndexed { index, line ->
+            label(home, line, -0.60f, 0.24f - index * 0.082f, 0.041f, 500, 36f, align = -1f).z = 0.01f
+        }
+        button(home, Glyph.BACK, -0.47f, -0.43f, 0.115f, glass = true) {
+            if (assistantPage > 0) { assistantPage--; buildHome() }
+        }
+        label(home, "${assistantPage + 1} / ${pages.size}", -0.20f, -0.43f, 0.039f, 600).z = 0.01f
+        button(home, Glyph.NEXT, 0.07f, -0.43f, 0.115f, glass = true) {
+            if (assistantPage < pages.lastIndex) { assistantPage++; buildHome() }
+        }
+        button(home, Glyph.SPEAKER, 0.26f, -0.43f, 0.105f, glass = true) { host.replayAssistant() }
+        button(home, Glyph.SILENCE, 0.43f, -0.43f, 0.105f, glass = true) { host.silenceAssistant() }
+        button(home, Glyph.MIC, 0.60f, -0.43f, 0.105f, glass = true) { host.requestVoice() }
     }
 
     private fun buildApps() {
         if (apps.isEmpty()) {
-            label(home, "Loading apps…", 0f, 0f, 0.05f)
+            label(home, "Carregando aplicativos…", 0f, 0f, 0.05f)
             return
         }
         val pages = apps.chunked(PER_PAGE)
@@ -202,7 +374,7 @@ class Scene(
                     app.frontTex = Gl.texture(app.front)
                 }
                 home.add(Element(gx, gy + 0.03f, 0.205f, 0.205f, Shaders.IMAGE).apply {
-                    radius = 0.1025f
+                    radius = 0.054f
                     tex = app.backTex
                     front = app.frontTex
                     lift = 0.07f
@@ -215,6 +387,16 @@ class Scene(
             }
         }
         if (pageCount > 1) {
+            // Dedicated large page controls supplement the original swipe and initials.
+            for ((x, delta) in listOf(-0.89f to -1, 0.89f to 1)) {
+                home.add(Element(x, -0.60f, 0.13f, 0.105f, Shaders.SOLID).apply {
+                    radius = 0.045f
+                    color = floatArrayOf(0.18f, 0.65f, 0.84f, 0.46f)
+                    hitPad = 0.015f
+                    onClick = { goTo(page + delta) }
+                })
+                label(home, if (delta < 0) "‹" else "›", x, -0.60f, 0.063f, 650).z = 0.008f
+            }
             // Initials instead of page dots: jump straight to a page in a long list.
             val step = minOf(0.105f, 1.5f / pageCount)
             home.add(Element(0f, -0.60f, step * pageCount + 0.05f, 0.105f, Shaders.GLASS).apply { radius = 0.0525f; color = floatArrayOf(0f, 0f, 0f, 0f) })
@@ -222,7 +404,7 @@ class Scene(
                 val x = (p - (pageCount - 1) / 2f) * step
                 home.add(Element(x, -0.60f, step * 0.92f, 0.085f, Shaders.SOLID).apply {
                     radius = 0.0425f
-                    color = floatArrayOf(1f, 1f, 1f, if (p == page) 0.3f else 0f)
+                    color = floatArrayOf(0.25f, 0.75f, 0.95f, if (p == page) 0.5f else 0f)
                     onClick = { goTo(p) }
                 })
                 label(home, list.first().label.take(1).uppercase(Locale.getDefault()), x, -0.60f, 0.042f, 600).z = 0.005f
@@ -243,7 +425,7 @@ class Scene(
     }
 
     private fun buildEnvironments() {
-        val names = listOf("Lake", "Moon", "Dunes", "Real world")
+        val names = listOf("Lago", "Lua", "Dunas", "Mundo real")
         for (i in 0..3) {
             val x = if (i % 2 == 0) -0.33f else 0.33f
             val y = if (i < 2) 0.27f else -0.22f
@@ -266,8 +448,8 @@ class Scene(
         // Gradually turns the real world into the selected landscape.
         val y = -0.56f
         home.add(Element(0f, y, 1.26f, 0.14f, Shaders.GLASS).apply { radius = 0.07f; color = floatArrayOf(0f, 0f, 0f, 0f) })
-        label(home, "Blend", -0.57f, y, 0.042f, 600, align = -1f).z = 0.005f
-        for ((k, name) in listOf("Lake", "Moon", "Dunes").withIndex()) {
+        label(home, "Mesclar", -0.57f, y, 0.042f, 600, align = -1f).z = 0.005f
+        for ((k, name) in listOf("Lago", "Lua", "Dunas").withIndex()) {
             val x = -0.2f + k * 0.17f
             home.add(Element(x, y, 0.15f, 0.085f, Shaders.SOLID).apply {
                 radius = 0.0425f
@@ -340,57 +522,73 @@ class Scene(
             }
             label(home, value, w / 2 - 0.26f, y, 0.042f, 600).z = 0.005f
         }
-        toggle("Gaze to select", prefs.dwell) { prefs.dwell = it }
-        toggle("Hand tracking (pinch)", prefs.hands) { prefs.hands = it }
-        toggle("Pointer follows my hand", prefs.handPointer) { prefs.handPointer = it }
-        toggle("VR headset view", prefs.stereo) { prefs.stereo = it }
-        toggle("Wrist menu (turn your palm toward you)", prefs.wristMenu) { prefs.wristMenu = it }
-        toggle("Record demo video (flat, 1080p)", prefs.demo) { prefs.demo = it }
+        toggle("Selecionar pelo olhar", prefs.dwell) { prefs.dwell = it }
+        toggle("Gestos com as mãos", prefs.hands) { prefs.hands = it }
+        toggle("Cursor pela mão", prefs.handPointer) { prefs.handPointer = it }
+        toggle("Modo óculos VR", prefs.stereo) { prefs.stereo = it }
+        toggle("Menu pela palma", prefs.wristMenu) { prefs.wristMenu = it }
+        toggle("Gravar vídeo (1080p)", prefs.demo) { prefs.demo = it }
         stepper("Volume", host.volume(0)) { host.volume(it) }
-        stepper("Eye distance (IPD)", "${prefs.ipdMm} mm") { prefs.ipdMm += it }
-        stepper("Field of view", "${100 * 42 / prefs.lensMm}%") { prefs.lensMm -= it * 2 }
-        stepper("Lens correction", "${prefs.distortion}%") { prefs.distortion += it * 10 }
+        stepper("Distância IPD", "${prefs.ipdMm} mm") { prefs.ipdMm += it }
+        stepper("Campo de visão", "${100 * 42 / prefs.lensMm}%") { prefs.lensMm -= it * 2 }
+        stepper("Correção da lente", "${prefs.distortion}%") { prefs.distortion += it * 10 }
         val y = rowY()
         home.add(Element(if (room.active) -0.3f else 0f, y, 0.5f, 0.1f, Shaders.SOLID).apply {
             radius = 0.05f
             color = floatArrayOf(1f, 1f, 1f, 0.16f)
             onClick = { host.recenter() }
         })
-        label(home, "Recenter", if (room.active) -0.3f else 0f, y, 0.045f, 600).z = 0.008f
+        label(home, "Centralizar", if (room.active) -0.3f else 0f, y, 0.045f, 600).z = 0.008f
         if (room.active) {
             home.add(Element(0.3f, y, 0.52f, 0.1f, Shaders.SOLID).apply {
                 radius = 0.05f
                 color = floatArrayOf(1f, 1f, 1f, 0.16f)
                 onClick = { host.rescan() }
             })
-            label(home, "Rescan room", 0.3f, y, 0.042f, 600).z = 0.008f
+            label(home, "Mapear novamente", 0.3f, y, 0.042f, 600).z = 0.008f
         }
+    }
+
+    fun voiceIndicator(message: String, armed: Boolean) {
+        voiceStatus = message
+        if (wakeArmed != armed) { wakeArmed = armed; buildTabs(); dockDirty = true }
+        statusText = ""
+        refreshStatus()
     }
 
     private fun refreshStatus() {
         val time = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date())
-        val hand = if (room.active && !room.tracked) "   ·   Finding position" else if (!prefs.hands) "" else if (handSeen) "   ·   Hand visible" else "   ·   Looking for hand"
+        val hand = if (room.active && !room.tracked) "   ·   Localizando" else if (!prefs.hands) "" else if (handSeen) "   ·   Mão visível" else "   ·   Buscando mão"
         val value = "$time   ·   ${thermal.batteryPercent}%   ·   ${thermal.batteryTemp.toInt()}°C" + hand +
+            "|v" + voiceStatus +
             if (windows.isNotEmpty()) "|w" else ""
         if (value == statusText) return
         statusText = value
         status.rebuild {
             val hasWindows = windows.isNotEmpty()
             status.add(Element(0f, if (hasWindows) 0.06f else 0f, if (prefs.hands || room.active) 1.15f else 0.74f, 0.09f, Shaders.GLASS).apply { radius = 0.045f; color = floatArrayOf(0f, 0f, 0f, 0f); blocks = false })
-            label(status, value.removeSuffix("|w"), 0f, if (hasWindows) 0.06f else 0f, 0.042f, 600).z = 0.005f
+            label(status, value.substringBefore("|v"), 0f, if (hasWindows) 0.06f else 0f, 0.042f, 600).z = 0.005f
+            if (voiceStatus.isNotEmpty()) {
+                val y = if (hasWindows) -0.175f else -0.115f
+                status.add(Element(0f, y, 0.97f, 0.10f, Shaders.SOLID).apply {
+                    radius = 0.05f; color = floatArrayOf(0.04f, 0.30f, 0.39f, 0.95f)
+                    onClick = { if (wakeArmed) host.toggleWake() else host.requestVoice() }
+                })
+                label(status, voiceStatus + " · parar", 0f, y, 0.036f, 650, 27f).z = 0.008f
+            }
             if (hasWindows) {
                 status.add(Element(-0.15f, -0.055f, 0.52f, 0.095f, Shaders.GLASS).apply {
                     radius = 0.0475f
                     color = floatArrayOf(0f, 0f, 0f, 0f)
                     onClick = { setHome(false) }
                 })
-                label(status, "Open windows (${windows.size})", -0.15f, -0.055f, 0.038f, 600).z = 0.006f
+                label(status, "Janelas (${windows.size})", -0.15f, -0.055f, 0.038f, 600).z = 0.006f
                 status.add(Element(0.27f, -0.055f, 0.28f, 0.095f, Shaders.GLASS).apply {
                     radius = 0.0475f
                     color = floatArrayOf(0f, 0f, 0f, 0f)
                     onClick = { gather() }
                 })
-                label(status, "Gather", 0.27f, -0.055f, 0.038f, 600).z = 0.006f
+                label(status, "Reunir", 0.27f, -0.055f, 0.038f, 600).z = 0.006f
             }
         }
     }
@@ -413,7 +611,7 @@ class Scene(
     // ---------------------------------------------------------------- windows
 
     private fun open(app: AppEntry) {
-        windows.firstOrNull { it.app === app }?.let {
+        windows.firstOrNull { it.app.component == app.component }?.let {
             windows.remove(it)
             windows.add(it)
             it.movedByUser = false
@@ -426,13 +624,17 @@ class Scene(
                 waiting = app
                 host.reconnect()
                 toast("Connecting for ${app.label}; it will open when ready")
-            } else toast("Shizuku is off. Complete the steps on the start screen")
+            } else toast("Shizuku inativo. Confira a tela inicial")
             return
         }
         // No window is ever closed automatically, so unsaved work isn't lost.
         if (windows.size >= MAX_WINDOWS) {
-            toast("Up to $MAX_WINDOWS windows can be open. Close one first")
+            toast("Limite de $MAX_WINDOWS janelas. Feche uma primeiro")
             return
+        }
+        if (app.backTex == 0) {
+            app.backTex = Gl.texture(app.back)
+            app.frontTex = Gl.texture(app.front)
         }
         val window = AppWindow(app, app.landscape, shell)
         windows.add(window)
@@ -447,7 +649,7 @@ class Scene(
     fun onShellReady() {
         val app = waiting ?: return
         waiting = null
-        if (homeVisible) open(app)
+        if (!scanning && (homeVisible || windows.isNotEmpty())) open(app)
     }
 
     /** The newest goes in the middle, the others on either side; windows moved by the user are left alone. */
@@ -463,6 +665,7 @@ class Scene(
             place(w, yaw, 0f, 2f)
         }
         focused = windows.lastOrNull()
+        dockDirty = true
     }
 
     private fun buildWindow(win: AppWindow): Unit = win.panel.rebuild {
@@ -534,6 +737,7 @@ class Scene(
         )
         cinema = win
         focused = win
+        dockDirty = true
         place(win, deg(atan2(headNow[8], headNow[10])), 3f, 4.5f)
         // Make it span ~70 degrees (relative to the wall distance if snapped).
         p.targetScale = (1.4f * win.distance / win.width).coerceIn(1f, 9f)
@@ -568,7 +772,7 @@ class Scene(
         windows.forEach { it.movedByUser = false }
         arrange()
         setHome(false)
-        toast("Windows gathered in front of you")
+        toast("Janelas reunidas à frente")
     }
 
     private fun openWrist() {
@@ -589,12 +793,13 @@ class Scene(
     private fun buildWrist(): Unit = wrist.rebuild {
         val real = prefs.environment == Environment.CAMERA
         val items = buildList {
-            add(Triple(Glyph.APPS, "Home") { if (windows.isNotEmpty()) setHome(!homeVisible) })
-            add(Triple(Glyph.ARRANGE, "Gather") { gather() })
-            add(Triple(Glyph.RECENTER, "Recenter") { host.recenter() })
-            if (real) add(Triple(Glyph.IMMERSE, "Immersion $immersion%") {
+            add(Triple(Glyph.APPS, "Início") { if (windows.isNotEmpty()) setHome(!homeVisible) })
+            add(Triple(Glyph.ARRANGE, "Reunir") { gather() })
+            add(Triple(Glyph.RECENTER, "Centralizar") { host.recenter() })
+            add(Triple(Glyph.MIC, "Voz") { host.requestVoice() })
+            if (real) add(Triple(Glyph.IMMERSE, "Imersão $immersion%") {
                 setImmersion(if (immersion >= 100) 0 else if (immersion >= 50) 100 else 50)
-                toast(if (immersion == 0) "Real world" else "Immersion $immersion%")
+                toast(if (immersion == 0) "Mundo real" else "Imersão $immersion%")
                 if (tab == Tab.ENVIRONMENTS) buildHome()
             })
         }
@@ -714,6 +919,8 @@ class Scene(
     private fun setHome(visible: Boolean) {
         homeVisible = visible || windows.isEmpty()
         if (homeVisible) {
+            dockQuick = false
+            dockDirty = true
             exitCinema(true)
             // The home view opens in the current gaze direction.
             val yaw = rayYaw()
@@ -905,7 +1112,7 @@ class Scene(
     }
 
     private fun focus(win: AppWindow) {
-        focused = win
+        if (focused !== win) { focused = win; dockDirty = true }
     }
 
     private fun drag() {
@@ -972,6 +1179,7 @@ class Scene(
         if (toast.alpha > 0.01f) add(toast)
         if (status.alpha > 0.01f) add(status)
         if (tabs.alpha > 0.01f) add(tabs)
+        if (dock.alpha > 0.01f) add(dock)
         if (home.alpha > 0.01f) add(home)
         if (scan.alpha > 0.01f) add(scan)
         // Nearer windows cover farther ones.
@@ -1039,7 +1247,10 @@ class Scene(
         scan.visible = scanning
         home.visible = homeVisible && !scanning
         tabs.visible = home.visible
-        status.visible = home.visible
+        status.visible = home.visible || voiceStatus.isNotEmpty()
+        dock.visible = prefs.desktopDock && !homeVisible && !scanning && cinema == null && windows.isNotEmpty()
+        dock.targetYaw = home.targetYaw
+        if (dock.visible && dockDirty) { buildDock(); dockDirty = false }
         val grabbing = isDown && pressed?.element?.grab == true
         wallAlpha += ((if (scanning) 1f else if (grabbing) 0.8f else 0f) - wallAlpha) * ease
         pageAnim += (page - pageAnim) * ease
@@ -1047,7 +1258,7 @@ class Scene(
             if (hit?.panel === wrist) wristUntil = maxOf(wristUntil, now + 2000)
             if (now > wristUntil || scanning) wrist.visible = false
         }
-        for (p in listOf(home, tabs, status, toast, scan, wrist)) p.update(ease, eye)
+        for (p in listOf(home, tabs, status, toast, scan, wrist, dock)) p.update(ease, eye)
         for (w in windows) {
             w.panel.visible = !homeVisible && !scanning && (cinema == null || cinema === w)
             w.panel.update(if (isDown && pressed?.panel === w.panel) 1f - exp(-dt * 16f) else ease, eye)

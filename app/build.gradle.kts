@@ -14,11 +14,11 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "dev.kurucan.vision"
+        applicationId = "com.cosmonex.cosmodex"
         minSdk = 33 // Reliable virtual displays with shell privileges arrived in Android 13.
         targetSdk = 35
-        versionCode = 25
-        versionName = "1.24"
+        versionCode = 38
+        versionName = "1.0.0-rc6"
         // x86_64 is for emulator testing only; the release build ships just the phone ABI.
         ndk { abiFilters += listOf("arm64-v8a") }
     }
