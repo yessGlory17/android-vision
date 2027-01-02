@@ -16,7 +16,8 @@ class ThermalGuard(private val context: Context, private val onChange: (Level) -
 
     @Volatile var batteryTemp = 0f; private set
     @Volatile var batteryPercent = -1; private set
-    var level = Level.COOL; private set
+    @Volatile var level = Level.COOL; private set
+    val temperatureLabel: String get() = if (batteryTemp > 0f) String.format(java.util.Locale.US, "%.1f°C", batteryTemp) else "--°C"
 
     private val listener = PowerManager.OnThermalStatusChangedListener { status = it; evaluate() }
     private val receiver = object : BroadcastReceiver() {

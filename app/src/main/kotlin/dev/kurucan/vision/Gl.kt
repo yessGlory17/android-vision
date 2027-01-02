@@ -65,8 +65,9 @@ class Target(val width: Int, val height: Int, mipmaps: Boolean = false, repeat: 
         glViewport(0, 0, width, height)
     }
 
+    fun releaseFramebuffer() { glDeleteFramebuffers(1, intArrayOf(fbo), 0) }
     fun release() {
-        glDeleteFramebuffers(1, intArrayOf(fbo), 0)
+        releaseFramebuffer()
         Gl.delete(tex)
     }
 }

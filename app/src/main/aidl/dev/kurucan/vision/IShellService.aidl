@@ -19,4 +19,9 @@ interface IShellService {
     oneway void touch(int displayId, int action, float x, float y, long downTime) = 7;
     oneway void scroll(int displayId, float x, float y, float h, float v) = 8;
     oneway void key(int displayId, int action, int keyCode, int metaState) = 9;
+    int createDesktopDisplay(in Surface surface) = 10;
+    String desktopTasks(int displayId) = 11;
+    oneway void mouse(int displayId, int action, float x, float y, int buttons, int changed, long downTime) = 12;
+    String launchChat(int displayId, String packageName) = 13;
+    String launchSearch(int displayId, String packageName, String query) = 14;
 }

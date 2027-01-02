@@ -1,0 +1,3 @@
+# RC32 — Comfort UI
+
+Refine visual shell before adding new capabilities. Larger list rows, readable headers, selected state, icons in key actions, neutral charcoal-blue surface palette. Compact dock prioritizes live windows over favorites, maximum four app entries; all remaining apps are available from the launcher. Secondary window toolbar/resize handle fades out when inactive and cannot receive hits, except during an already captured gesture. Titlebars and minimize/close remain. Click content or titlebar to activate a monitor. No app/display or workspace lifecycle changes. Physical headset readability and comfort not yet measured.

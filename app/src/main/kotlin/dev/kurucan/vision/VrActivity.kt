@@ -2,6 +2,10 @@ package dev.kurucan.vision
 
 import android.content.ComponentName
 import android.content.Intent
+import android.speech.SpeechRecognizer
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import androidx.activity.result.contract.ActivityResultContracts
 import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.opengl.GLES30.*
@@ -43,6 +47,11 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     private var roomOpened = false
     /** Peak rotation speed, decaying slowly; camera frames arrive late. */
     private var motion = 0f
+    private val renderPolicy = RenderPolicy()
+    private var activeRenderScale = 1.2f
+    private var eyesDirty = true
+    private var uploadedCameraSerial = -1L
+    @Volatile private var mouseAttached = false
     private var statFrames = 0
     private var statWorst = 0f
     private var statSince = 0L
@@ -50,10 +59,291 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     private val roomRestarts = ArrayDeque<Long>()
     /** There is one camera: CameraX must wait while room scanning is starting. */
     private var roomPending = false
-    private var started = false
+    @Volatile private var started = false
+    @Volatile private var resumedAt = 0L
     @Volatile private var scanWanted = true
     private val io = Executors.newSingleThreadScheduledExecutor()
     private val main = Handler(Looper.getMainLooper())
+    private val ambientSound=V9AmbientSound.Player()
+    private val ambientTick=object:Runnable{override fun run(){if(!started)return;ambientSound.update(V9AmbientSound.mode(prefs.ambientSound,prefs.environment,prefs.beachRain,level.ordinal,recognizer!=null||wakeArmed||assistantJob?.isDone==false),prefs.ambientSoundVolume);main.postDelayed(this,1000L)}}
+    private var recognizer: SpeechRecognizer? = null
+    private lateinit var speaker: AssistantSpeech
+    private var lastAnswer = ""
+    private var speechEpoch = 0
+    private val dialogue=V9ConversationSession()
+    private var dialogueReply=false
+    private var dialogueSpoke=false
+    private var dialogueResume:Runnable?=null
+    private fun endDialogue(){dialogue.stop();dialogueReply=false;dialogueSpoke=false;dialogueResume?.let{main.removeCallbacks(it)};dialogueResume=null}
+    private fun dialogueSpeech(active:Boolean){
+        if(!dialogueReply)return
+        if(active){dialogueSpoke=true;return}
+        if(!dialogueSpoke)return
+        dialogueReply=false;dialogueSpoke=false
+        dialogueResume=Runnable{
+            dialogueResume=null
+            if(started&&!isFinishing&&prefs.continuousDialogue&&level<ThermalGuard.Level.HOT&&recognizer==null&&!wakeArmed&&dialogue.next(SystemClock.uptimeMillis())){
+                assistantVoice=true;beginVoice()
+            }else endDialogue()
+        }.also{main.postDelayed(it,650L)}
+    }
+    private var wakeArmed = false
+    private var wakeUntil = 0L
+    private var wakeExtended=false
+    private var wakeAwaitingCommand=false
+    private var wakeAttempts = 0
+    private var wakeRestart: Runnable? = null
+    private var wakeDeadline: Runnable? = null
+    private var permissionForWake = false
+
+    override fun toggleWake() = runOnUiThread {
+        if (!started || isFinishing) return@runOnUiThread
+        endDialogue()
+        if (wakeArmed) { endWake("Ativação por voz desarmada"); return@runOnUiThread }
+        if (level >= ThermalGuard.Level.HOT) { post { it.toast("Celular quente. Escuta indisponível") }; return@runOnUiThread }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            permissionForWake = true
+            voicePermission.launch(android.Manifest.permission.RECORD_AUDIO)
+            return@runOnUiThread
+        }
+        speechEpoch++
+        speaker.stop()
+        stopVoice()
+        wakeArmed = true
+        wakeExtended=prefs.mascotExtendedWake
+        wakeUntil = SystemClock.uptimeMillis() + WakePhrase.sessionMs(wakeExtended)
+        wakeAttempts = 0
+        wakeDeadline = Runnable { if (wakeArmed) endWake("Sessão de ativação encerrada") }.also {
+            main.postDelayed(it, WakePhrase.sessionMs(wakeExtended))
+        }
+        nextWake()
+    }
+
+    private fun endWake(message: String = "") {
+        wakeArmed = false
+        wakeAwaitingCommand=false
+        wakeRestart?.let { main.removeCallbacks(it) }
+        wakeDeadline?.let { main.removeCallbacks(it) }
+        wakeRestart = null
+        wakeDeadline = null
+        stopVoice()
+        if (message.isNotEmpty() && started) post { it.toast(message) }
+    }
+
+    private fun nextWake() {
+        if (!wakeArmed) return
+        if (!started || isFinishing || level >= ThermalGuard.Level.HOT ||
+            SystemClock.uptimeMillis() >= wakeUntil || wakeAttempts >= WakePhrase.maxAttempts(wakeExtended)) {
+            endWake("Sessão de ativação encerrada"); return
+        }
+        wakeAttempts++
+        beginVoice(true)
+    }
+
+    private fun retryWake() {
+        if (!wakeArmed) return
+        post { it.voiceIndicator("Ei, Minerva · aguardando", true) }
+        wakeRestart?.let { main.removeCallbacks(it) }
+        wakeRestart = Runnable { wakeRestart = null; nextWake() }.also { main.postDelayed(it, 1200) }
+    }
+
+    override fun mediaCommand(kind:VoiceCommand.Kind) = runOnUiThread {
+        if(!started||isFinishing)return@runOnUiThread
+        val key=when(kind){
+            VoiceCommand.Kind.MEDIA_PLAY->KeyEvent.KEYCODE_MEDIA_PLAY
+            VoiceCommand.Kind.MEDIA_PAUSE->KeyEvent.KEYCODE_MEDIA_PAUSE
+            VoiceCommand.Kind.MEDIA_NEXT->KeyEvent.KEYCODE_MEDIA_NEXT
+            VoiceCommand.Kind.MEDIA_PREVIOUS->KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            else->return@runOnUiThread
+        }
+        val result=runCatching{
+            audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN,key))
+            audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP,key))
+        }
+        post{it.toast(if(result.isSuccess)"Comando de mídia enviado" else "Controle de mídia indisponível")}
+    }
+
+    override fun commandFeedback(text:String) = runOnUiThread {
+        if(!started||isFinishing)return@runOnUiThread
+        post{it.toast(text)}
+        if(prefs.speakAnswers&&level<ThermalGuard.Level.HOT&&recognizer==null&&!wakeArmed&&assistantJob?.isDone!=false)
+            speaker.speakLocal(text,prefs.speechRate)
+    }
+
+    override fun companionComment(text:String) = runOnUiThread {
+        if(!started||isFinishing||!prefs.mascotInitiative||recognizer!=null||wakeArmed||assistantJob?.isDone==false)return@runOnUiThread
+        post{it.toast(text)}
+        // Spontaneous comments use offline TTS only: no additional provider requests or credits.
+        if(prefs.speakAnswers&&level==ThermalGuard.Level.COOL)speaker.speakLocal(text,prefs.speechRate)
+    }
+
+    override fun replayAssistant() = runOnUiThread {
+        if (!started || isFinishing) return@runOnUiThread
+        if (recognizer != null || wakeArmed) { post { it.toast("Encerre a escuta antes de reproduzir") }; return@runOnUiThread }
+        if (lastAnswer.isBlank()) { post { it.toast("Nenhuma resposta para reproduzir") }; return@runOnUiThread }
+        speaker.speak(lastAnswer, prefs.speechRate, if(prefs.fishSpeech)AssistantClient.config(this) else null)
+    }
+
+    override fun silenceAssistant() = runOnUiThread {
+        endDialogue()
+        speechEpoch++
+        speaker.stop()
+    }
+    private val assistantExecutor = Executors.newSingleThreadExecutor()
+    private var assistantJob: java.util.concurrent.Future<*>? = null
+    private var assistantGeneration = 0
+    private fun handlePhrase(phrase: String, askAssistant:Boolean=false) {
+        if(askAssistant){
+            if(VoiceCommand.normalize(phrase) in listOf("encerrar conversa","pare de ouvir","fim da conversa")){endDialogue();post{it.toast("Conversa encerrada")};return}
+            val command=V9AgentTools.command(phrase)
+            if(command!=null){endDialogue();post{it.voiceCommand(command)};return}
+        }
+        val question = if(askAssistant)phrase.trim() else AssistantQuestion.extract(phrase)
+        if (question == null) { post { it.voiceCommand(phrase) }; return }
+        if (question.isBlank()) { post { it.toast("Diga: pergunte à IA, seguido da pergunta") }; return }
+        val config = AssistantClient.config(this)
+        if (config == null) { post { it.showAssistant(question, "IA desativada. Configure o servidor na tela inicial.") }; return }
+        if (assistantJob?.isDone == false) { post { it.toast("Já existe uma pergunta em andamento") }; return }
+        val generation = ++assistantGeneration
+        val answerSpeechEpoch = speechEpoch
+        lastAnswer = ""
+        post { world ->
+            world.conversationThinking(true);world.showAssistant(question, "Consultando a IA…")
+            val spatial=world.assistantSpatialContext()?.json()
+            main.post {
+                if(started&&generation==assistantGeneration)submitAssistant(config,question,generation,answerSpeechEpoch,spatial)
+            }
+        }
+    }
+    private fun submitAssistant(config:AssistantClient.Config,question:String,generation:Int,answerSpeechEpoch:Int,spatial:org.json.JSONObject?){
+        assistantJob = assistantExecutor.submit {
+            val answer = MinervaMemory(this).use { memory ->
+                val response=AssistantClient.ask(config,question,memory.recent(),spatial)
+                if(response.success)memory.record(question,response.text)
+                response
+            }
+            main.post {
+                if (started && generation == assistantGeneration) {
+                    lastAnswer = if(answer.success)answer.text else ""
+                    post { it.conversationThinking(false);if(answer.success)it.conversationExpression(answer.expression);it.showAssistant(question, answer.text, false) }
+                    if (answer.success && prefs.speakAnswers && recognizer == null && !wakeArmed && speechEpoch == answerSpeechEpoch) {
+                        dialogueReply=dialogue.active(SystemClock.uptimeMillis())&&prefs.continuousDialogue
+                        dialogueSpoke=false
+                        speaker.speak(answer.text, V9VoiceDelivery.rate(prefs.speechRate,answer.expression,prefs.mascotExpressiveVoice), if(prefs.fishSpeech)config else null)
+                    }
+                }
+            }
+        }
+    }
+    private var voiceTimeout: Runnable? = null
+    private var assistantVoice=false
+    private val voicePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val wasWake = permissionForWake
+        permissionForWake = false
+        if (granted && started) {
+            if (wasWake) post { it.toast("Microfone autorizado. Selecione ativação novamente") }
+            else beginVoice()
+        } else if (started) post { it.toast("Microfone não autorizado") }
+    }
+
+    override fun requestVoice() = requestVoice(false)
+    override fun requestAssistantVoice() = requestVoice(true)
+    private fun requestVoice(askAssistant:Boolean) = runOnUiThread {
+        if (!started || isFinishing) return@runOnUiThread
+        val wasDialogue=dialogue.active(SystemClock.uptimeMillis())
+        endDialogue()
+        speechEpoch++
+        speaker.stop()
+        if(wasDialogue&&recognizer==null){post{it.toast("Conversa encerrada")};return@runOnUiThread}
+        if (wakeArmed) { endWake("Ativação encerrada"); return@runOnUiThread }
+        if (recognizer != null) {
+            stopVoice()
+            post { it.toast("Escuta encerrada") }
+        } else if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            if(askAssistant&&prefs.continuousDialogue)dialogue.start(SystemClock.uptimeMillis())
+            assistantVoice=askAssistant
+            permissionForWake = false
+            voicePermission.launch(android.Manifest.permission.RECORD_AUDIO)
+        } else {if(askAssistant&&prefs.continuousDialogue)dialogue.start(SystemClock.uptimeMillis());assistantVoice=askAssistant;beginVoice()}
+    }
+
+    private fun stopVoice() {
+        assistantVoice=false
+        voiceTimeout?.let { main.removeCallbacks(it) }
+        voiceTimeout = null
+        val current = recognizer
+        recognizer = null
+        current?.let { runCatching { it.cancel() }; runCatching { it.destroy() } }
+        if (::view.isInitialized) post { it.voiceIndicator(if (wakeArmed) "Ei, Minerva · aguardando" else "", wakeArmed) }
+    }
+
+    private fun beginVoice(wake: Boolean = false) {
+        if (!started || recognizer != null || isFinishing) return
+        if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+            if (wake) endWake()
+            post { it.toast("Reconhecimento local indisponível neste celular") }
+            return
+        }
+        try {
+            val current = SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+            recognizer = current
+            current.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) { if (recognizer === current) post { it.voiceIndicator(if (wake) "Ouvindo: Ei, Minerva" else "Microfone ativo", wake) } }
+                override fun onBeginningOfSpeech() = Unit
+                override fun onRmsChanged(rmsdB: Float) = Unit
+                override fun onBufferReceived(buffer: ByteArray?) = Unit
+                override fun onEndOfSpeech() = Unit
+                override fun onPartialResults(partialResults: Bundle?) = Unit
+                override fun onEvent(eventType: Int, params: Bundle?) = Unit
+                override fun onError(error: Int) {
+                    if (recognizer !== current) return
+                    stopVoice()
+                    if (wake && wakeArmed && error in listOf(SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {wakeAwaitingCommand=false;retryWake()}
+                    else if (wake) endWake("Ativação indisponível ($error)")
+                    else if (started) {endDialogue();post { it.toast("Voz indisponível ou não reconhecida. Tente novamente ($error)") }}
+                }
+                override fun onResults(results: Bundle?) {
+                    if (recognizer !== current) return
+                    val phrase = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                    val askAssistant=assistantVoice
+                    stopVoice()
+                    if (!started) return
+                    if (wake) {
+                        val addressed=WakePhrase.command(phrase.orEmpty())
+                        val direct=if(wakeAwaitingCommand)addressed?:V9AgentTools.command(phrase.orEmpty()) else addressed
+                        wakeAwaitingCommand=false
+                        if(wakeArmed&&direct!=null){
+                            if(wakeExtended){post{it.voiceCommand(direct)};retryWake()}
+                            else{endWake();post{it.voiceCommand(direct)}}
+                        }else if(wakeArmed&&WakePhrase.stops(phrase.orEmpty())){
+                            endWake("Escuta encerrada")
+                        }else if (wakeArmed && WakePhrase.matches(phrase.orEmpty())) {
+                            if(wakeExtended){wakeAwaitingCommand=true;post{it.toast("Estou ouvindo. Diga seu comando")};retryWake()}
+                            else{endWake();post { it.toast("Minerva ativada. Diga seu comando") };beginVoice()}
+                        } else if (wakeArmed) retryWake()
+                    } else if (phrase.isNullOrBlank()) {endDialogue();post { it.toast("Nenhum comando reconhecido") }}
+                    else handlePhrase(phrase,askAssistant)
+                }
+            })
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR")
+                .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            current.startListening(intent)
+            voiceTimeout = Runnable {
+                if (recognizer === current) {
+                    stopVoice()
+                    if (wake && wakeArmed) {wakeAwaitingCommand=false;retryWake()}
+                    else if (started) {endDialogue();post { it.toast("Tempo de escuta encerrado") }}
+                }
+            }.also { main.postDelayed(it, 12000) }
+            post { it.voiceIndicator(if (wake) "Ei, Minerva · iniciando" else "Microfone ativo", wake) }
+        } catch (_: Exception) {
+            if (wake) endWake() else stopVoice()
+            post { it.toast("Não foi possível iniciar a voz local") }
+        }
+    }
 
     @Volatile private var scene: Scene? = null
     @Volatile private var apps: List<AppEntry> = emptyList()
@@ -78,6 +368,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         prefs = Prefs(this)
+        speaker = AssistantSpeech(this, { message -> if (started) post { it.toast(message) } }, { active -> if(started){post { it.conversationSpeech(active) };dialogueSpeech(active)} })
         stereo = prefs.stereo
         head = HeadTracker(this)
         audio = getSystemService(AudioManager::class.java)
@@ -102,8 +393,13 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             setEGLConfigChooser(RecordableConfigChooser)
             preserveEGLContextOnPause = true
             setRenderer(this@VrActivity)
+            isFocusableInTouchMode = true
+            pointerIcon = android.view.PointerIcon.getSystemIcon(this@VrActivity, android.view.PointerIcon.TYPE_NULL)
+            setOnCapturedPointerListener { _, event -> handleMouse(event, true) }
         }
         setContentView(view)
+        view.requestFocus()
+        getSystemService(android.hardware.input.InputManager::class.java).registerInputDeviceListener(mouseDevices, main)
         hideBars()
         rotation = display.rotation
         getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, main)
@@ -133,18 +429,41 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     override fun onStart() {
         super.onStart()
+        view.queueEvent { lastFrame = 0L; statSince = 0L; statFrames = 0; statWorst = 0f }
+        resumedAt = SystemClock.uptimeMillis()
         started = true
+        main.removeCallbacks(ambientTick);main.post(ambientTick)
+        reportMousePresence()
         head.start()
         thermal.start()
         view.onResume()
         applyCamera()
         // Reattach app displays that were stopped while in the background.
-        post { s -> s.openWindows().forEach { w -> shell.call { it.setSurface(w.displayId, w.surface) } } }
+        post { s -> s.openWindows().forEach { w -> if (w.displayId >= 0 && !w.closed) shell.call { it.setSurface(w.displayId, w.surface) } } }
+    }
+
+    override fun onPause() {
+        mouseFrames.reset()
+        if (view.hasPointerCapture()) view.releasePointerCapture()
+        post { it.mouseOff(); it.cancelPress(); it.resetKeyboardInput(); it.clearClipboardSession() }
+        endDialogue()
+        if (wakeArmed) endWake()
+        else stopVoice()
+        super.onPause()
     }
 
     override fun onStop() {
+        started = false
+        main.removeCallbacks(ambientTick);ambientSound.stop()
+        endWake()
+        speechEpoch++
+        speaker.stop()
+        assistantGeneration++
+        assistantJob?.cancel(true)
+        assistantJob = null
+        stopVoice()
         // Nothing runs in the background: sensors, camera, GPU and virtual displays stop.
-        post { s -> s.openWindows().forEach { w -> shell.call { it.setSurface(w.displayId, null) } } }
+        post { s -> s.openWindows().forEach { w -> if (w.displayId >= 0 && !w.closed) shell.call { it.setSurface(w.displayId, null) } } }
         view.queueEvent(::stopDemo) // finalize the file cleanly (before GL stops)
         camera.configure(passthrough = false, hands = false)
         head.stop()
@@ -156,7 +475,13 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     }
 
     override fun onDestroy() {
+        main.removeCallbacks(ambientTick);ambientSound.stop()
+        endWake()
+        speaker.close()
+        assistantExecutor.shutdownNow()
+        stopVoice()
         getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
+        getSystemService(android.hardware.input.InputManager::class.java).unregisterInputDeviceListener(mouseDevices)
         camera.close()
         io.shutdownNow()
         Thread { if (io.awaitTermination(5, TimeUnit.SECONDS)) room.close() }.start()
@@ -167,7 +492,8 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideBars()
+        if (hasFocus) { hideBars(); if (::view.isInitialized) reportMousePresence() }
+        else if (::view.isInitialized) { mouseFrames.reset(); if (view.hasPointerCapture()) view.releasePointerCapture(); post { it.cancelMouseButtons(); it.cancelPress(); it.resetKeyboardInput() } }
     }
 
     private fun hideBars() = window.insetsController?.run {
@@ -180,16 +506,16 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     // ---------------------------------------------------------------- heat and camera
 
     private fun onHeat(next: ThermalGuard.Level) {
-        // By design, resolution and refresh rate never drop with heat. Heat is limited by stopping the
-        // camera (43 °C) and leaving VR (47 °C).
+        // Resolution is constrained by RenderPolicy; retain camera shutdown and critical exit.
         level = next
         when (next) {
             ThermalGuard.Level.HOT -> {
-                post { it.toast("Phone is warm: camera paused (hand and room tracking stopped)") }
+                if (wakeArmed) endWake("Ativação pausada por temperatura")
+                post { it.toast("Temperatura alta: câmera pausada. Retire os óculos se o aparelho estiver quente.") }
                 applyCamera()
             }
             ThermalGuard.Level.CRITICAL -> {
-                Toast.makeText(this, "VR was closed because the phone got too hot. Let it cool down for a bit.", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Minerva encerrada por proteção térmica. Retire o aparelho dos óculos e deixe esfriar.", Toast.LENGTH_LONG).show()
                 finish()
             }
             else -> applyCamera()
@@ -203,19 +529,25 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         // onSurfaceCreated calls this again once the scene is ready.
         if (roomPending || !started || scene == null) return
         val allowed = level < ThermalGuard.Level.HOT && cameraAllowed()
+        camera.economical = prefs.s24Profile
+        val suspendHands = prefs.s24Profile && mouseAttached
+        if (suspendHands && !camera.handsSuspended) camera.handsStopped()
+        camera.handsSuspended = suspendHands
         if (roomOpened) {
             if (!allowed) {
+                if (prefs.environment == Environment.CAMERA) post { it.cameraUnavailable("Câmera indisponível. Retorno à praia.") }
                 // Pause ARCore on the GL thread while rendering continues.
                 if (room.active) view.queueEvent {
                     room.pause()
-                    scene?.cancelScan("Phone is warm, camera paused")
+                    scene?.environment?.dropRoom()
+                    scene?.cameraUnavailable("Câmera pausada. Retorno à praia.")
                 }
                 camera.handsStopped()
                 return
             }
             camera.configure(passthrough = false, hands = false)
             if (room.active || room.resume()) {
-                if (!prefs.hands) camera.handsStopped()
+                if (!prefs.hands || suspendHands) camera.handsStopped()
                 if (scanWanted) {
                     scanWanted = false
                     post { it.startScan() }
@@ -227,9 +559,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         val passthrough = prefs.environment == Environment.CAMERA
         if (!allowed && (passthrough || prefs.hands) && level < ThermalGuard.Level.HOT)
             post { it.toast("No camera permission. You can grant it on the start screen") }
-        if (!allowed && passthrough) post { it.environment.select(0) }
+        if (!allowed && passthrough) post { it.cameraUnavailable("Câmera indisponível. Retorno à praia.") }
         else post { it.environment.select(prefs.environment) }
-        camera.configure(allowed && passthrough, allowed && prefs.hands)
+        camera.configure(allowed && passthrough, allowed && prefs.hands && !suspendHands)
     }
 
     private val pinchSink = object : PinchDetector.Sink {
@@ -237,6 +569,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         override fun onHand(tips: FloatArray, closeness: Float, depth: Float, palm: Float) = post { it.handAt(tips, closeness, depth, palm) }
         override fun onHandLost() = post { it.handGone() }
         override fun onPinchUp() = post { it.handRelease() }
+        override fun onPinchCancel() = post { it.handCancel() }
     }
 
     // ---------------------------------------------------------------- Scene.Host (called from the GL thread)
@@ -248,44 +581,115 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             if (window.closed) return@execute
             val error = try {
                 val service = shell.service ?: error("Shizuku is not connected")
-                window.displayId = service.createDisplay("Vision: ${window.app.label}", w, h, AppWindow.DPI, window.surface)
-                service.launch(window.displayId, window.app.component)
+                window.displayId = if (window.desktop) service.createDesktopDisplay(window.surface)
+                    else service.createDisplay("Minerva: ${window.app.label}", w, h, window.density, window.surface)
+                if (window.closed || window.desktop) null else if (window.chatWeb) service.launchChat(window.displayId,window.app.component.substringBefore('/'))
+                else service.launch(window.displayId, window.app.component)
             } catch (e: Exception) {
                 Log.e("Vision", "window", e)
                 e.message ?: e.javaClass.simpleName
             }
-            if (window.closed) shell.call { it.releaseDisplay(window.displayId) }
+            if (window.closed) releaseWindowDisplay(window)
             else if (error != null) {
                 Log.e("Vision", "launch: $error")
                 post {
                     it.close(window)
-                    it.toast("Couldn't open ${window.app.label}. Long-press its icon to open it on the phone")
+                    it.toast(if (window.desktop) "Desktop virtual recusado pela ROM. Janelas comuns continuam disponíveis." else "Não foi possível abrir ${window.app.label} em VR. Pressione o ícone por mais tempo para abrir no celular.")
+                }
+            } else {
+                window.readyAt = SystemClock.uptimeMillis()
+                window.launchReady = true
+                if (window.desktop) window.desktopTasks = "Display criado; aguardando launcher"
+                post {
+                    if (!window.closed && window.displayId >= 0) {
+                        if (window.pixelW != w || window.pixelH != h)
+                            shell.call { service -> service.resizeDisplay(window.displayId, window.pixelW, window.pixelH, window.density) }
+                        if (!started) shell.call { service -> service.setSurface(window.displayId, null) }
+                    }
                 }
             }
         }
     }
 
+    override fun launchInDesktop(window: AppWindow, app: AppEntry) {
+        io.execute {
+            if (window.closed || !window.desktop || !window.launchReady || window.displayId < 0) return@execute
+            val result = runCatching { val service = shell.service ?: error("Shizuku indisponível"); service.launch(window.displayId, app.component) }
+            post { it.toast(if(result.isSuccess && result.getOrNull()==null) "Solicitação de abertura enviada ao desktop" else "Não foi possível iniciar o app no desktop") }
+        }
+    }
+
+    override fun launchSearchIn(window:AppWindow,query:String){
+        io.execute {
+            if(window.closed||!window.launchReady||window.displayId<0)return@execute
+            val result=runCatching{
+                val service=shell.service?:error("Shizuku indisponível")
+                service.launchSearch(window.displayId,window.app.component.substringBefore('/'),query)
+            }
+            post{it.toast(if(result.isSuccess&&result.getOrNull()==null)"Pesquisa solicitada ao navegador" else "Não foi possível iniciar a pesquisa")}
+        }
+    }
+
+    override fun launchChatIn(window: AppWindow, app: AppEntry) {
+        io.execute {
+            if (window.closed || !window.launchReady || window.displayId < 0) return@execute
+            val result = runCatching {
+                val service = shell.service ?: error("Shizuku indisponível")
+                service.launchChat(window.displayId,app.component.substringBefore('/'))
+            }
+            post { it.toast(if(result.isSuccess && result.getOrNull()==null) "ChatGPT solicitado ao navegador" else "Navegador recusou abertura do ChatGPT") }
+        }
+    }
+
+    // Serialize display release with creation on the same IO executor.
+    private fun releaseWindowDisplay(window: AppWindow) {
+        val id = window.displayId
+        window.displayId = -1
+        window.launchReady = false
+        if (id >= 0) shell.call { it.releaseDisplay(id) }
+    }
+
     override fun closeWindow(window: AppWindow) {
-        if (window.displayId >= 0) runCatching { io.execute { shell.call { it.releaseDisplay(window.displayId) } } }
+        runCatching { io.execute { releaseWindowDisplay(window) } }
     }
 
     /** Closes a window left empty after the user backs out of its app. */
+    private var lastMemoryRead=0L
+    @Volatile private var renderMemoryLow=false
     private fun watchWindows() {
+        if (!started) return
+        val clock=SystemClock.uptimeMillis()
+        if(clock-lastMemoryRead>=2000L) {
+            lastMemoryRead=clock
+            runCatching {
+                val info=android.app.ActivityManager.MemoryInfo()
+                getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(info)
+                val snapshot=DeviceMemory(info.availMem,info.totalMem,info.lowMemory)
+                renderMemoryLow=snapshot.low
+                post { it.updateMemory(snapshot) }
+            }
+        }
         val s = scene ?: return
         val open = java.util.concurrent.CompletableFuture<List<AppWindow>>()
         view.queueEvent { open.complete(s.openWindows()) }
         val windows = runCatching { open.get(500, TimeUnit.MILLISECONDS) }.getOrNull() ?: return
         for (w in windows) {
-            if (w.displayId < 0) continue
-            when (shell.call { it.hasContent(w.displayId) }) {
-                1 -> w.hadContent = true
-                -1 -> w.hadContent = true // Can't be queried on this ROM: keep the window, the user closes it.
-                0 -> {
-                    val failed = !w.hadContent
-                    if (failed && SystemClock.uptimeMillis() - w.launchedAt < 8000) continue
-                    post {
+            if (!started || w.closed || !w.launchReady || w.displayId < 0) continue
+            if (w.desktop) {
+                w.desktopTasks = shell.call { it.desktopTasks(w.displayId) } ?: "Shizuku indisponível"
+                continue // A desktop may legitimately have no app tasks; do not auto-close it.
+            }
+            val now = SystemClock.uptimeMillis()
+            val result = shell.call { it.hasContent(w.displayId) }
+            if (result == 1 || result == -1) w.hadContent = true
+            val age = now - maxOf(w.readyAt, resumedAt)
+            if (w.health.observe(result, age, w.hadContent)) {
+                val failed = !w.hadContent
+                w.health.reset()
+                post {
+                    if (started && !w.closed && SystemClock.uptimeMillis() - resumedAt >= 3000L) {
                         it.close(w)
-                        if (failed) it.toast("${w.app.label} didn't open in a window")
+                        if (failed) it.toast("${w.app.label} não abriu em uma janela VR.")
                     }
                 }
             }
@@ -302,10 +706,25 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         }.onFailure { post { it.toast("Couldn't open the app") } }
     }
 
+    private var lastHandRetry = 0L
+    override fun retryHands() {
+        runOnUiThread {
+            val now = SystemClock.uptimeMillis()
+            if (!started || now - lastHandRetry < 2000L) return@runOnUiThread
+            if (level >= ThermalGuard.Level.HOT || !cameraAllowed()) {
+                post { it.toast("Câmera indisponível: temperatura ou permissão. Continue pelo olhar.") }
+                return@runOnUiThread
+            }
+            lastHandRetry = now
+            camera.retryHands()
+            applyCamera()
+        }
+    }
+
     override fun settingsChanged() {
         stereo = prefs.stereo
         lensDirty = true
-        runOnUiThread(::applyCamera)
+        runOnUiThread { if (!prefs.relativeMouse && view.hasPointerCapture()) view.releasePointerCapture(); applyCamera() }
     }
 
     override fun reconnect() = runOnUiThread(shell::bind)
@@ -322,6 +741,29 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         scene?.recentered()
     }
 
+    // Android clipboard access is explicit, foreground only, and uses no shell privileges.
+    override fun readClipboard(request:Long) = runOnUiThread {
+        val value=if(started && hasWindowFocus()) runCatching {
+            val manager=getSystemService(android.content.ClipboardManager::class.java)
+            val clip=manager.primaryClip
+            if(clip!=null && clip.itemCount>0) clip.getItemAt(0).text?.let {
+                if(it.length<=SpatialClipboard.MAX_LENGTH) it.toString() else null
+            } else null
+        }.getOrNull() else null
+        if(started) post { it.clipboardImported(request,value) }
+    }
+
+    override fun writeClipboard(request:Long,value:String) = runOnUiThread {
+        val success=started && hasWindowFocus() && value.length<=SpatialClipboard.MAX_LENGTH && runCatching {
+            val clip=android.content.ClipData.newPlainText("Minerva",value)
+            clip.description.extras=android.os.PersistableBundle().apply {
+                putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE,true)
+            }
+            getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(clip)
+        }.isSuccess
+        if(started) post { it.clipboardExported(request,success) }
+    }
+
     override fun volume(step: Int): String {
         if (step != 0) audio.adjustStreamVolume(
             AudioManager.STREAM_MUSIC, if (step > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER, 0,
@@ -335,40 +777,129 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     // Single-screen mode: on the GL thread.
     private var touching = false
+    private var touchPinching=false
+    private var touchPinchSpan=0f
+    private var touchMultiConsumed=false
     private var looking = false
     private var touchX = 0f
     private var touchY = 0f
     private var lookYaw = 0f
     private var lookPitch = 0f
 
+    private var mouseDevice = -1
+    private val mouseFrames = MouseFrameQueue()
+    private fun mouseConnected(): Boolean = InputDevice.getDeviceIds().any { id ->
+        InputDevice.getDevice(id)?.let { d -> !d.isVirtual && (d.supportsSource(InputDevice.SOURCE_MOUSE) || d.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE)) } == true
+    }
+    private fun reportMousePresence() {
+        val connected = mouseConnected()
+        val changed = mouseAttached != connected
+        mouseAttached = connected
+        if (!connected && changed) mouseFrames.reset()
+        post { it.mousePresence(connected) }
+        if (changed && started && prefs.s24Profile) applyCamera()
+    }
+    private val mouseDevices = object : android.hardware.input.InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) = reportMousePresence()
+        override fun onInputDeviceChanged(deviceId: Int) = reportMousePresence()
+        override fun onInputDeviceRemoved(deviceId: Int) {
+            reportMousePresence()
+            if (deviceId != mouseDevice) return
+            mouseDevice = -1
+            mouseFrames.reset()
+            if (view.hasPointerCapture()) view.releasePointerCapture()
+            post { it.mouseOff() }
+        }
+    }
+
+    private fun isMouse(e: MotionEvent) =
+        e.isFromSource(InputDevice.SOURCE_MOUSE) || e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
+            (e.pointerCount > 0 && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
+
+    // Intercept mouse events before Android translates them into ordinary screen taps.
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean =
+        if (isMouse(e)) handleMouse(e, false) else super.dispatchTouchEvent(e)
+
+    override fun dispatchGenericMotionEvent(e: MotionEvent): Boolean =
+        if (isMouse(e)) handleMouse(e, false) else super.dispatchGenericMotionEvent(e)
+
+    private fun handleMouse(e: MotionEvent, captured: Boolean): Boolean {
+        if (!started) return true
+        mouseDevice = e.deviceId
+        if (!mouseAttached) { mouseAttached = true; if (prefs.s24Profile) applyCamera() }
+        val action = e.actionMasked
+        if (action == MotionEvent.ACTION_CANCEL) { mouseFrames.reset(); return true }
+        if (action == MotionEvent.ACTION_HOVER_EXIT || action == MotionEvent.ACTION_HOVER_ENTER) return true
+        val relative = captured || e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+        val move = action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_HOVER_MOVE
+        var mask = e.buttonState
+        if (action == MotionEvent.ACTION_BUTTON_PRESS) mask = mask or e.actionButton
+        if (action == MotionEvent.ACTION_BUTTON_RELEASE) mask = mask and e.actionButton.inv()
+        if (action == MotionEvent.ACTION_DOWN && mask == 0) mask = MotionEvent.BUTTON_PRIMARY
+        if (action == MotionEvent.ACTION_UP) mask = e.buttonState and MotionEvent.BUTTON_PRIMARY.inv()
+        var x=e.x; var y=e.y
+        if (relative && move) for (i in 0 until e.historySize) { x+=e.getHistoricalX(i); y+=e.getHistoricalY(i) }
+        // UI coordinates belong to the actual View, not to the eye render target.
+        val vw=view.width.coerceAtLeast(1); val vh=view.height.coerceAtLeast(1)
+        val h = if (action == MotionEvent.ACTION_SCROLL) e.getAxisValue(MotionEvent.AXIS_HSCROLL) else 0f
+        val v = if (action == MotionEvent.ACTION_SCROLL) e.getAxisValue(MotionEvent.AXIS_VSCROLL) else 0f
+        val buttons = mask
+        // Capture hides the Android pointer and delivers unbounded relative movement.
+        // If capture is unavailable, absolute coordinates still drive the spatial ray.
+        if (prefs.relativeMouse && stereo && move && !relative && buttons == 0 && !view.hasPointerCapture() && hasWindowFocus()) {
+            view.requestFocus()
+            view.requestPointerCapture()
+        }
+        // Motion is delivered on the same frame as the pose and hit geometry used to draw the cursor.
+        mouseFrames.offer(MousePacket(x,y,relative,move,buttons,vw,vh,stereo,h,v))
+        return true
+    }
+
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val action = e.actionMasked
         val x = e.x
         val y = e.y
+        val span=if(e.pointerCount>=2)hypot(e.getX(0)-e.getX(1),e.getY(0)-e.getY(1)) else 0f
         post { s ->
             if (stereo) {
                 // Cardboard button: touching anywhere on the screen means "click".
                 if (action == MotionEvent.ACTION_DOWN) s.press()
-                else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) s.release()
+                else if (action == MotionEvent.ACTION_UP) s.release()
+                else if (action == MotionEvent.ACTION_CANCEL) s.cancelPress()
                 return@post
             }
             when (action) {
                 MotionEvent.ACTION_DOWN -> {
                     touching = true
+                    touchPinching=false;touchMultiConsumed=false;touchPinchSpan=0f
+                    s.beginDirectTouch()
                     touchX = x; touchY = y
                     aim(s)
                     looking = !s.press()
                 }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if(!touchMultiConsumed&&span>12f&&s.beginMascotPinch()){
+                        touchPinching=true;touchMultiConsumed=true;touchPinchSpan=span;looking=false
+                    }
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    if(touchPinching){touchPinching=false;s.cancelPress()}
+                }
                 MotionEvent.ACTION_MOVE -> {
+                    if(touchMultiConsumed){if(touchPinching&&span>0f)s.mascotPinch(span/touchPinchSpan);return@post}
                     if (looking) {
                         lookYaw += (x - touchX) * MONO_FOV / height
                         lookPitch = (lookPitch + (y - touchY) * MONO_FOV / height).coerceIn(-80f, 80f)
                     }
                     touchX = x; touchY = y
+                    aim(s)
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    touchX = x; touchY = y
                     aim(s)
-                    s.release()
+                    if (action == MotionEvent.ACTION_CANCEL||touchMultiConsumed) s.cancelPress() else s.release()
+                    touchPinching=false;touchMultiConsumed=false
+                    s.endDirectTouch()
                     touching = false
                     looking = false
                 }
@@ -398,12 +929,14 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 if (!stereo && e.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) return super.dispatchKeyEvent(e)
                 if (down && e.repeatCount == 0) post { it.onHome() }
             }
+            KeyEvent.KEYCODE_BUTTON_L1 -> if (down && e.repeatCount == 0) toggleWake()
+            KeyEvent.KEYCODE_BUTTON_X -> if (down && e.repeatCount == 0) requestVoice()
             KeyEvent.KEYCODE_BUTTON_B -> if (down && e.repeatCount == 0) post { it.onBack() }
             KeyEvent.KEYCODE_BACK -> return super.dispatchKeyEvent(e)
             else -> {
                 if (gamepad || e.isSystem) return super.dispatchKeyEvent(e)
-                val action = e.action; val code = e.keyCode; val meta = e.metaState
-                post { it.onKey(action, code, meta) }
+                if (started && (e.action==KeyEvent.ACTION_DOWN || e.action==KeyEvent.ACTION_UP))
+                    mouseFrames.offer(MousePacket.keyboard(KeyboardPacket(e.deviceId,e.action,e.keyCode,e.metaState,e.repeatCount,e.unicodeChar)))
             }
         }
         return true
@@ -432,7 +965,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         }
         lensProgram = Program(Shaders.LENS_V, Shaders.LENS_F)
         scene = Scene(this, prefs, shell, thermal, room, this).also { if (apps.isNotEmpty()) it.setApps(apps) }
-        runOnUiThread(::applyCamera) // don't lose requests that arrived before the scene
+        runOnUiThread { applyCamera(); reportMousePresence() } // don't lose requests that arrived before the scene
     }
 
     override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
@@ -444,18 +977,37 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     override fun onDrawFrame(gl: GL10?) {
         val s = scene ?: return
         val now = System.nanoTime()
-        val dt = ((now - lastFrame) * 1e-9f).coerceIn(0.001f, 0.05f)
+        val raw = if (lastFrame == 0L) 1f / 60f else (now - lastFrame) * 1e-9f
+        val dt = raw.coerceIn(0.001f, 0.05f)
         lastFrame = now
+        val mode = prefs.renderMode
+        renderPolicy.tune(prefs.s24Profile)
+        renderPolicy.memory(renderMemoryLow)
+        renderPolicy.constrain(mode, level.ordinal)
+        if (statSince == 0L || raw > 1f) { statSince = now; statFrames = 0; statWorst = 0f }
         statFrames++
-        statWorst = max(statWorst, dt)
+        statWorst = max(statWorst, raw)
         if (now - statSince > 2_000_000_000L) {
-            android.util.Log.i("Vision", "frame: ${statFrames * 1_000_000_000L / (now - statSince)}/s worst=${(statWorst * 1000).toInt()}ms heat=$level")
+            val fps = (statFrames * 1_000_000_000L / (now - statSince)).toInt()
+            val worst = (statWorst * 1000).toInt()
+            renderPolicy.sample(fps, worst, mode, level.ordinal)
+            s.renderStats(fps, worst, if (stereo) renderPolicy.scale else 1f)
+            android.util.Log.i("Minerva", "frame: $fps/s worst=${worst}ms heat=$level scale=${renderPolicy.scale}")
             statFrames = 0
             statWorst = 0f
             statSince = now
         }
+        if (activeRenderScale != renderPolicy.scale) {
+            activeRenderScale = renderPolicy.scale
+            eyesDirty = true
+        }
 
-        if (!room.active && prefs.environment == Environment.CAMERA) synchronized(camera.lock) { camera.frame?.let(s.environment::uploadCamera) }
+        if (!room.active && prefs.environment == Environment.CAMERA && uploadedCameraSerial != camera.frameSerial) {
+            synchronized(camera.lock) {
+                camera.frame?.let(s.environment::uploadCamera)
+                uploadedCameraSerial = camera.frameSerial
+            }
+        }
         if (stereo || room.active) head.read(headM, rotation)
         motion = max(head.turnRate, motion - dt * 2.5f)
         if (room.active && room.stalledFor > STALL_MS) recoverRoom(s)
@@ -464,7 +1016,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             // Hand tracking doesn't depend on positional tracking: it runs on every new camera frame even when tracking is lost.
             if (room.newFrame) {
                 // Lens intrinsics arrive with the first tracked pose; until then hand position can't be computed.
-                if (prefs.hands && room.lens[0] > 0f) {
+                if (prefs.hands && !camera.handsSuspended && room.lens[0] > 0f) {
                     val flip = rotation == Surface.ROTATION_270
                     // If the previous frame's hand image is ready, hand it to the worker; start reading the next one without waiting.
                     var taken = false
@@ -491,6 +1043,13 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         } else aim(s)
         s.pointWithHand(headM, dt, stereo, touching)
         s.update(dt)
+        for (packet in mouseFrames.drain()) {
+            if (packet.cancel) { s.cancelQueuedMouse(); s.resetKeyboardInput() }
+            else if (packet.key != null) { val k=packet.key; s.onKey(k.action,k.code,k.meta,k.device,k.repeat,k.unicode) }
+            else if (s.mouseInput(packet.x,packet.y,packet.relative,packet.move,packet.buttons,
+                    packet.width,packet.height,packet.stereo,packet.scrollH,packet.scrollV))
+                runOnUiThread { if (view.hasPointerCapture()) view.releasePointerCapture() }
+        }
         if (stereo) drawStereo(s) else drawMono(s)
         recordDemo(s, dt)
     }
@@ -542,6 +1101,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     private fun drawStereo(s: Scene) {
         if (lensDirty) rebuildLens()
+        if (eyesDirty) resizeEyes()
         val target = eyes ?: return
         val half = prefs.ipdMm / 2000f
         target.bind()
@@ -559,6 +1119,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         lensProgram.use()
         Gl.bind(0, target.tex)
         glUniform1i(lensProgram["uTex"], 0)
+        glUniform1f(lensProgram["uCenterWeight"],VisualProfile.centerWeight(prefs.visualMode,activeRenderScale))
+        glUniform1f(lensProgram["uVisualBrightness"],VisualProfile.brightness(prefs.visualBrightness))
+        glUniform1f(lensProgram["uVisualWarmth"],VisualProfile.warmth(prefs.visualWarmth))
         glBindBuffer(GL_ARRAY_BUFFER, lensMesh)
         glEnableVertexAttribArray(0)
         glEnableVertexAttribArray(1)
@@ -568,15 +1131,17 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         glDisableVertexAttribArray(1)
     }
 
+    private val eyeShift = FloatArray(16)
+    private val eyeViewScratch = FloatArray(16)
     private fun drawEye(s: Scene, l: Float, b: Float, r: Float, t: Float, eyeX: Float, head: FloatArray = headM) {
         tans[0] = l; tans[1] = b; tans[2] = r; tans[3] = t
         Matrix.frustumM(proj, 0, l * NEAR, r * NEAR, b * NEAR, t * NEAR, NEAR, 50f)
         Matrix.transposeM(view4, 0, head, 0)
         Matrix.translateM(view4, 0, -room.position[0], -room.position[1], -room.position[2])
-        val shift = FloatArray(16)
+        val shift = eyeShift
         Matrix.setIdentityM(shift, 0)
         shift[12] = -eyeX
-        val eyeView = FloatArray(16)
+        val eyeView = eyeViewScratch
         Matrix.multiplyMM(eyeView, 0, shift, 0, view4, 0)
         Matrix.multiplyMM(viewProj, 0, proj, 0, eyeView, 0)
         s.draw(head, viewProj, tans)
@@ -593,7 +1158,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     /** When on, every ~33 ms renders and records a flat undistorted view, separate from the headset view. */
     private fun recordDemo(s: Scene, dt: Float) {
-        if (!prefs.demo || !started) return stopDemo()
+        if (!prefs.demo || !started || level >= ThermalGuard.Level.HOT) return stopDemo()
         if (recorder == null && !demoFailed) {
             recorder = DemoRecorder.start(this)
             if (recorder == null) {
@@ -677,8 +1242,14 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         if (lensMesh != 0) glDeleteBuffers(1, intArrayOf(lensMesh), 0)
         lensMesh = Gl.buffer(data)
 
+        eyesDirty = true
+    }
+
+    private fun resizeEyes() {
+        eyesDirty = false
+        val metrics = resources.displayMetrics
         // At the center, 1 = the screen's native resolution.
-        val quality = MAX_QUALITY
+        val quality = activeRenderScale
         val density = prefs.lensMm / 1000f * metrics.xdpi / 0.0254f * quality
         val ew = max(64, ((lens.outer + lens.inner) * density).toInt())
         val eh = max(64, (lens.vertical * 2 * density).toInt())

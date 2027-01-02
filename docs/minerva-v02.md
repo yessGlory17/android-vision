@@ -1,0 +1,3 @@
+# Minerva 0.2 — spatial launcher
+
+VR-only development on minerva-vr. Launcher filters installed, pinned and running applications. Pin editing uses explicit clicks (long press still launches on phone outside edit mode). Pins persist locally by component ID. The dock prioritizes open windows, then user pins. The window switcher opens the running filter, including minimized windows. Only the current and adjacent launcher pages are built; previously loaded icon textures remain cached, so no memory reduction is claimed without measurement. Assistant remains a secondary tab, not a wearable service. Native layout and visibility require headset testing; the maximum remains three real app windows.

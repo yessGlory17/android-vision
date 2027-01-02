@@ -33,8 +33,18 @@ class Environment(private val drawQuad: () -> Unit) {
     /** Cinema: the surroundings dim (0..1). */
     var dim = 0f
     private var dimNow = 0f
+    var atmosphere=V9Atmosphere.DAY
+    private val atmosphereNow=floatArrayOf(1f,1f,1f,1f)
+    private var skyBlendNow=0f
+    private var skyWarmthNow=0f
+    var rain=0f
+    private var rainNow=0f
+    private var rainTime=0f
+    var brightness = 1f
+    private var brightnessNow = 1f
     private val blendPainter = runCatching { Program(Shaders.SCREEN_V, Shaders.BLEND_F) }.getOrNull()
-    private val shade get() = fade * (1f - 0.8f * dimNow)
+    private val shade get() = fade * (1f - 0.8f * dimNow) * (if (shown == CAMERA) 1f else brightnessNow)
+    val light get() = shade
 
     /** The blend opens around [yaw] (degrees), the gaze direction. */
     fun immersionToward(yaw: Float) {
@@ -61,7 +71,7 @@ class Environment(private val drawQuad: () -> Unit) {
     val texture get() = if (shown == CAMERA) roomPano?.tex ?: cameraTex else pano?.tex ?: 0
 
     fun select(kind: Int) {
-        wanted = kind
+        wanted = WorldCatalog.normalize(kind)
     }
 
     fun thumbnail(kind: Int): Int {
@@ -74,12 +84,20 @@ class Environment(private val drawQuad: () -> Unit) {
         drawQuad()
         Gl.bind(0, t.tex)
         glGenerateMipmap(GL_TEXTURE_2D)
+        val tex = t.tex
+        t.releaseFramebuffer()
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
-        return t.tex
+        return tex
     }
 
     /** Spreads heavy generation across frames: doesn't stall or overheat the GPU. */
     fun update(dt: Float) {
+        // Never leave the old panorama fully black while waiting for a camera frame.
+        if (wanted == CAMERA && cameraTex == 0 && roomPano == null && shown != CAMERA) {
+            if (shown < 0 && generate(WorldCatalog.BEACH)) shown = WorldCatalog.BEACH
+            fade = (fade + dt * 1.2f).coerceAtMost(1f)
+            return
+        }
         if (shown != wanted) {
             fade = (fade - dt * 3f).coerceAtLeast(0f)
             if (fade > 0f) return
@@ -98,6 +116,19 @@ class Environment(private val drawQuad: () -> Unit) {
         immersionNow += ((if (ready) immersion else 0f) - immersionNow) * (1f - kotlin.math.exp(-dt * 2.2f))
         if (immersionNow < 0.002f && immersion == 0f) immersionNow = 0f
         dimNow += (dim - dimNow) * (1f - kotlin.math.exp(-dt * 3f))
+        brightnessNow += (brightness.coerceIn(0.4f, 1f) - brightnessNow) * (1f - kotlin.math.exp(-dt * 3f))
+        val target=if(shown==WorldCatalog.BEACH)atmosphere else V9Atmosphere.DAY
+        val blend=(1f-kotlin.math.exp(-dt*1.6f)).coerceIn(0f,1f)
+        atmosphereNow[0]+=(target.red-atmosphereNow[0])*blend
+        atmosphereNow[1]+=(target.green-atmosphereNow[1])*blend
+        atmosphereNow[2]+=(target.blue-atmosphereNow[2])*blend
+        atmosphereNow[3]+=(target.shade-atmosphereNow[3])*blend
+        skyBlendNow+=(target.skyBlend-skyBlendNow)*blend
+        skyWarmthNow+=(target.skyWarmth-skyWarmthNow)*blend
+        val rainTarget=if(shown==WorldCatalog.BEACH)rain.coerceIn(0f,1f) else 0f
+        rainNow+=(rainTarget-rainNow)*blend
+        if(rainTarget==0f&&rainNow<.005f)rainNow=0f
+        if(rainNow>.005f)rainTime=(rainTime+dt.coerceIn(0f,.1f))%256f
     }
 
     /** Generates one tile of the environment; true when all are done. */
@@ -131,6 +162,7 @@ class Environment(private val drawQuad: () -> Unit) {
 
     /** Room scanning was disabled; the camera image is head-locked again. */
     fun dropRoom() {
+        roomPano?.release()
         roomPano = null
     }
 
@@ -280,6 +312,12 @@ class Environment(private val drawQuad: () -> Unit) {
         glUniformMatrix4fv(sky["uHead"], 1, false, head, 0)
         glUniform4fv(sky["uTan"], 1, tan, 0)
         glUniform1f(sky["uFade"], shade)
+        val saturation=when(shown) { WorldCatalog.BEACH -> VisualHarmony.BEACH_SATURATION; WorldCatalog.CINEMA -> VisualHarmony.CINEMA_SATURATION; else -> 1f }
+        val highlight=when(shown) { WorldCatalog.BEACH -> VisualHarmony.BEACH_HIGHLIGHT; WorldCatalog.CINEMA -> VisualHarmony.CINEMA_HIGHLIGHT; else -> 0f }
+        glUniform2f(sky["uHarmony"],saturation,highlight)
+        if(shown==WorldCatalog.BEACH)glUniform4fv(sky["uAtmosphere"],1,atmosphereNow,0) else glUniform4f(sky["uAtmosphere"],1f,1f,1f,1f)
+        glUniform2f(sky["uSkyMood"],if(shown==WorldCatalog.BEACH)skyBlendNow else 0f,skyWarmthNow)
+        glUniform2f(sky["uRain"],if(shown==WorldCatalog.BEACH)rainNow else 0f,rainTime)
         glUniform1i(sky["uCamera"], if (isCamera) 1 else if (realWorld) 2 else 0)
         glUniform2f(sky["uCamTan"], CAM_TAN_X, CAM_TAN_Y)
         drawQuad()
@@ -317,6 +355,8 @@ class Environment(private val drawQuad: () -> Unit) {
 
     companion object {
         const val CAMERA = 3
+        const val STUDIO = 4
+        const val THEATER = 5
         /** Poco F5 main camera: 6.49 x 4.87 mm sensor, 4.68 mm focal length. */
         const val CAM_TAN_X = 0.694f
         const val CAM_TAN_Y = 0.521f

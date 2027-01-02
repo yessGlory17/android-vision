@@ -11,6 +11,7 @@ class PinchDetector(private val sink: Sink) {
         fun onHand(tips: FloatArray, closeness: Float, depth: Float, palm: Float)
         fun onPinchDown()
         fun onPinchUp()
+        fun onPinchCancel() = onPinchUp()
         fun onHandLost()
     }
 
@@ -45,7 +46,9 @@ class PinchDetector(private val sink: Sink) {
     }
 
     fun reset() {
-        release()
+        closedFrames = 0
+        openFrames = 0
+        if (down) { down = false; sink.onPinchCancel() }
         if (seen) sink.onHandLost()
         seen = false
     }

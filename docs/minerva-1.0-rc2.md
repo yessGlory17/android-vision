@@ -1,0 +1,3 @@
+# Minerva 1.0 RC2 — stability
+
+RC1 was built and passed automated tests. RC2 adds bounded app launch subprocess wait with concurrent capped output drain, explicit launch readiness, touch stream cancellation and input gating, serialized display cleanup, and debounce for empty-task observations. Empty observations only count after a launch/resume grace period and three consecutive empty samples. Unknown results do not imply closure. Apps still may be incompatible with virtual displays. Windows and preferences remain local. No changes to the wearable branch or virtual environments. Hardware tests still required: see minerva-1.0-rc1.md.

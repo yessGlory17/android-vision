@@ -18,6 +18,9 @@ class Element(var x: Float, var y: Float, var w: Float, var h: Float, val mode: 
     var grab = false
     /** Window corner resize handle. */
     var corner = false
+    /** Secondary controls are available on the focused monitor only. */
+    var secondaryChrome = false
+    var chromeIndicator = false
     var page = -1
     var onClick: (() -> Unit)? = null
     var onLong: (() -> Unit)? = null
@@ -62,13 +65,12 @@ class Panel(var yaw: Float = 0f, var pitch: Float = 0f, var dist: Float, val fre
         targetPos.copyInto(pos)
     }
 
-    fun update(ease: Float, anchor: FloatArray) {
+    fun update(ease: Float, anchor: FloatArray, opacityEase:Float=ease) {
         // Rotate along the shortest path.
         yaw += (((targetYaw - yaw + 540f) % 360f + 360f) % 360f - 180f) * ease
         pitch += (targetPitch - pitch) * ease
         scale += (targetScale - scale) * ease
-        alpha += ((if (visible) 1f else 0f) - alpha) * ease
-        if (visible && alpha > 0.995f) alpha = 1f
+        alpha=MotionPolicy.opacity(alpha,visible,opacityEase)
         if (free) for (i in 0..2) pos[i] += (targetPos[i] - pos[i]) * ease
         else {
             direction(yaw, pitch, pos)
@@ -78,17 +80,17 @@ class Panel(var yaw: Float = 0f, var pitch: Float = 0f, var dist: Float, val fre
         Matrix.translateM(matrix, 0, pos[0], pos[1], pos[2])
         Matrix.rotateM(matrix, 0, yaw, 0f, 1f, 0f)
         Matrix.rotateM(matrix, 0, pitch, 1f, 0f, 0f)
-        // Slides forward slightly while appearing.
-        Matrix.translateM(matrix, 0, 0f, 0f, -(1f - alpha) * 0.25f)
+        // Opacity never changes the spatial plane or cursor intersection.
         Matrix.scaleM(matrix, 0, scale, scale, scale)
     }
 
     /** Where the ray hits the panel plane (x, y within the panel and distance along the ray); false if behind. */
     fun intersect(origin: FloatArray, dir: FloatArray, out: FloatArray): Boolean {
         val s = scale * scale // columns are scaled: transpose / s = inverse
-        val x = origin[0] - pos[0]
-        val y = origin[1] - pos[1]
-        val z = origin[2] - pos[2]
+        // Intersect the rendered plane; opacity does not affect geometry.
+        val x = origin[0] - matrix[12]
+        val y = origin[1] - matrix[13]
+        val z = origin[2] - matrix[14]
         fun local(c: Int, a: Float, b: Float, d: Float) = (matrix[c] * a + matrix[c + 1] * b + matrix[c + 2] * d) / s
         val dz = local(8, dir[0], dir[1], dir[2])
         if (dz * scale > -0.05f) return false

@@ -8,9 +8,11 @@ local.properties
 *.aab
 
 # Signing secrets
+.signing/
 keystore.properties
 *.jks
 *.keystore
+backend/.env
 
 # Large media: publish as a release asset or video link instead
 *.mp4

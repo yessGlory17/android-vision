@@ -1,0 +1,3 @@
+# RC7 — corner resize
+
+A visible blue diagonal handle is available on all windows, including the experimental desktop. The upper-left corner is anchored using the initial panel plane. Mouse movement maps one-to-one in that plane without a large dead zone. Ordinary windows reflow on release, not during the gesture. Desktop preserves 1920×1080 and changes physical screen scale, not its internal resolution. Preview uses the existing frame without resetting fade on every rebuild. Cancellation restores the initial target position. Size limits are unchanged. Hardware verification is pending. No wearable changes.

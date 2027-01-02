@@ -16,6 +16,10 @@ vec2 equirect(vec3 d){ return vec2(atan(d.x, -d.z)/(2.0*PI)+0.5, asin(clamp(d.y,
 precision highp float;
 in vec2 vP; out vec4 o;
 uniform sampler2D uEnv; uniform mat4 uHead; uniform vec4 uTan; uniform float uFade; uniform int uCamera; uniform vec2 uCamTan;
+uniform vec2 uHarmony;
+uniform vec4 uAtmosphere;
+uniform vec2 uSkyMood;
+uniform vec2 uRain;
 $EQUIRECT
 void main(){
   vec2 t = mix(uTan.xy, uTan.zw, vP*0.5+0.5);
@@ -31,6 +35,37 @@ void main(){
       vec2 uv = equirect(d);
       for(float l=4.0;l<11.5;l+=1.5){ vec4 s = textureLod(uEnv, uv, l); c += (1.0-c.a)*s*min(1.0,0.35+s.a); }
       c.rgb = mix(vec3(0.16,0.165,0.18), c.rgb/max(c.a,0.004), smoothstep(0.0,0.05,c.a));
+    }
+    if(uCamera==0){
+      float l=dot(c.rgb,vec3(0.2126,0.7152,0.0722));
+      c.rgb=mix(vec3(l),c.rgb,uHarmony.x);
+      c.rgb*=1.0-uHarmony.y*smoothstep(0.48,1.0,l);
+      c.rgb=clamp(c.rgb*uAtmosphere.rgb*uAtmosphere.a,0.0,1.0);
+      if(uSkyMood.x>0.001){
+        float elevation=max(d.y,0.0);
+        float horizon=exp(-elevation*5.0);
+        vec3 night=mix(vec3(0.012,0.026,0.075),vec3(0.075,0.13,0.23),horizon);
+        vec3 sunset=mix(vec3(0.19,0.27,0.48),vec3(0.92,0.40,0.18),horizon);
+        vec3 skyColor=mix(night,sunset,uSkyMood.y);
+        // Preserve silhouettes and some cloud detail from the original panorama.
+        float skyMask=smoothstep(0.045,0.24,d.y)*smoothstep(0.08,0.32,l);
+        c.rgb=mix(c.rgb,skyColor*(0.74+0.26*l),skyMask*uSkyMood.x);
+      }
+      if(uRain.x>0.005){
+        // World-direction rain on an implicit spherical layer, not a head-locked overlay.
+        vec2 uv=equirect(d);
+        vec2 q=vec2(uv.x*180.0+uv.y*19.0,uv.y*42.0+uRain.y*18.0);
+        vec2 cell=floor(q);
+        float seed=fract(sin(dot(cell,vec2(12.9898,78.233)))*43758.5453);
+        vec2 f=fract(q);
+        float streak=(1.0-smoothstep(0.025,0.11,abs(f.x-(0.2+seed*0.6))))*
+          smoothstep(0.05,0.22,f.y)*(1.0-smoothstep(0.62,0.95,f.y));
+        streak*=step(0.72-uRain.x*0.24,seed);
+        float mist=exp(-abs(d.y)*7.0)*uRain.x*0.18;
+        c.rgb=mix(c.rgb,vec3(0.30,0.39,0.46),mist);
+        c.rgb=mix(c.rgb,c.rgb*0.76+vec3(0.06,0.07,0.08),uRain.x*0.50);
+        c.rgb=mix(c.rgb,vec3(0.65,0.77,0.86),streak*uRain.x*0.24);
+      }
     }
     o = vec4(c.rgb*uFade, 1.0);
   }
@@ -161,14 +196,14 @@ void main(){
   if(uMode==$IMAGE){ vec4 t=image(vUv); ${if (external) "" else "if(t.a>0.001) t.rgb/=t.a;"} c = t*uColor; }
   if(uMode==$GLASS){
     vec3 g = blurred(vW)*uFade; float l = dot(g,vec3(0.3,0.59,0.11));
-    g = mix(vec3(l),g,1.25)*0.72 + 0.085;
+    g = mix(vec3(l),g,0.88)*0.62 + 0.065;
     // Glass darkens in bright surroundings so white text stays readable.
     g /= 1.0+1.5*max(dot(g,vec3(0.3,0.59,0.11))-0.30,0.0);
     g = mix(g, uColor.rgb, uColor.a);
     // Edge light: bright at top and bottom, faint on the sides.
     float wdt = max(0.0035, aa*1.2); float rim = smoothstep(-wdt,-wdt*0.2,d);
-    float ny = abs(vP.y)/b.y; g += rim*(0.10+0.34*ny*ny);
-    g += 0.035*(vP.y/b.y);
+    float ny = abs(vP.y)/b.y; g += rim*(0.055+0.12*ny*ny);
+    g += 0.015*(vP.y/b.y);
     c = vec4(g, 0.94);
   }
   if(uHover>0.001){ float h = length(vP-uHit)/max(0.09, min(b.x,b.y)*1.3); c.rgb += uHover*(0.07+0.20*exp(-h*h))*max(c.a,0.0); if(uMode==$SOLID) c.a=max(c.a,uHover*0.16); }
@@ -182,14 +217,31 @@ void main(){ vUv=aUv; gl_Position=vec4(aPos,0.0,1.0); }"""
     const val LENS_F = """#version 300 es
 precision highp float;
 in vec3 vUv; out vec4 o; uniform sampler2D uTex;
+uniform float uCenterWeight; uniform float uVisualBrightness; uniform float uVisualWarmth;
+vec3 sampleEye(vec2 t, vec2 lo, vec2 hi){
+  return texture(uTex,clamp(t,lo,hi)).rgb;
+}
 void main(){
-  vec2 uv = clamp(vUv.xy,0.001,0.999);
-  // Both eyes sit side by side in one texture; z carries which eye it is.
-  vec2 t = vec2((uv.x+vUv.z)*0.5,uv.y);
-  // 4 samples per screen pixel: the oversized render shrinks smoothly without aliasing.
-  vec2 dx = dFdx(t)*0.25, dy = dFdy(t)*0.25;
-  vec3 c = texture(uTex,t+dx+dy).rgb+texture(uTex,t-dx-dy).rgb+texture(uTex,t+dx-dy).rgb+texture(uTex,t-dx+dy).rgb;
-  o = vec4(c*0.25,1.0);
+  vec2 px = 1.0 / vec2(textureSize(uTex,0));
+  float eye = step(0.5,vUv.z);
+  vec2 lo=vec2(eye*0.5+px.x*0.5,px.y*0.5);
+  vec2 hi=vec2(eye*0.5+0.5-px.x*0.5,1.0-px.y*0.5);
+  vec2 uv = clamp(vUv.xy,0.0,1.0);
+  vec2 t = vec2((uv.x+eye)*0.5,uv.y);
+  // Uniform branch: direct sampling when render resolution is already reduced.
+  vec3 c;
+  if(uCenterWeight>=0.999){
+    c=sampleEye(t,lo,hi);
+  }else{
+    // Keep derivative offsets bounded even near the stereo seam.
+    vec2 dx=clamp(dFdx(t)*0.25,-px*1.25,px*1.25);
+    vec2 dy=clamp(dFdy(t)*0.25,-px*1.25,px*1.25);
+    vec3 smoothColor=(sampleEye(t+dx+dy,lo,hi)+sampleEye(t-dx-dy,lo,hi)+
+      sampleEye(t+dx-dy,lo,hi)+sampleEye(t-dx+dy,lo,hi))*0.25;
+    c=uCenterWeight>0.0 ? mix(smoothColor,sampleEye(t,lo,hi),uCenterWeight) : smoothColor;
+  }
+  c*=uVisualBrightness*vec3(1.0,1.0-uVisualWarmth*0.35,1.0-uVisualWarmth);
+  o=vec4(c,1.0);
 }"""
 
     /** Environments are fully procedural; rendered into a texture once, then free per frame. */
@@ -274,11 +326,148 @@ vec3 dunes(vec3 d){
     s+=(hash(vec3(gl_FragCoord.xy,f))-0.5)*0.018; c=mix(c,mix(s,vec3(0.97,0.82,0.72),(1.0-f/4.0)*0.55),m); }
   return c;
 }
+// Stationary beach panorama: a ground plane, shoreline and ocean horizon.
+vec3 beach(vec3 d){
+  float y=max(d.y,0.0);
+  vec3 sun=normalize(vec3(-0.62,0.30,-1.0));
+  float sd=max(dot(sun,d),0.0);
+  vec3 sky=mix(vec3(0.85,0.86,0.78),vec3(0.23,0.54,0.73),smoothstep(0.0,0.7,y));
+  sky+=vec3(0.7,0.42,0.15)*(0.21*pow(sd,14.0)+0.9*pow(sd,1100.0));
+  if(d.y>=0.0){
+    float cl=smoothstep(0.53,0.76,fbm(vec3(d.xz/(y+0.18)*1.7,8.0),5));
+    return mix(sky,vec3(0.94,0.91,0.84),cl*0.66*smoothstep(0.01,0.15,y));
+  }
+  float t=1.55/max(-d.y,0.0008);
+  vec2 p=d.xz*t;
+  float shore=-5.2+0.7*sin(p.x*0.22)+0.3*sin(p.x*0.71);
+  float wet=shore-p.y;
+  float fadeDetail=exp(-t*0.025);
+  float grain=noise(vec3(p*20.0,4.0));
+  vec3 sand=vec3(0.78,0.65,0.46)*(0.90+0.20*grain*fadeDetail);
+  sand=mix(sand,vec3(0.54,0.43,0.28),smoothstep(-2.0,0.1,wet)*0.65);
+  float wave=sin(p.y*2.8+0.6*sin(p.x*0.55))+0.3*sin(p.y*7.1+p.x*0.6);
+  vec3 water=mix(vec3(0.20,0.58,0.57),vec3(0.025,0.23,0.33),smoothstep(0.0,22.0,wet));
+  water+=vec3(0.10,0.15,0.12)*wave*0.22*fadeDetail;
+  water=mix(water,sky,0.40*pow(1.0+d.y,5.0));
+  float foam=exp(-abs(wet-0.20-0.22*wave)*3.1)*0.8;
+  foam+=0.20*pow(max(0.0,wave),5.0)*exp(-max(wet,0.0)*0.6);
+  vec3 c=mix(sand,water,smoothstep(-0.12,0.44,wet));
+  c=mix(c,vec3(0.92,0.93,0.84),clamp(foam,0.0,0.9));
+  return mix(c,sky, smoothstep(100.0,650.0,t));
+}
+// Architectural scenes use analytic room intersections, not frame-by-frame ray marching.
+float rectMask(vec2 p, vec2 lo, vec2 hi) {
+  vec2 a=smoothstep(lo-vec2(0.008),lo+vec2(0.008),p);
+  vec2 b=1.0-smoothstep(hi-vec2(0.008),hi+vec2(0.008),p);
+  return a.x*a.y*b.x*b.y;
+}
+// Analytic solid boxes baked into the loft panorama, with shaded faces.
+void loftBox(vec3 ro,vec3 rd,vec3 lo,vec3 hi,vec3 material,inout float depth,inout vec3 color){
+  vec3 a=(lo-ro)/rd,b=(hi-ro)/rd;
+  vec3 nearT=min(a,b),farT=max(a,b);
+  float t=max(nearT.x,max(nearT.y,nearT.z));
+  float end=min(farT.x,min(farT.y,farT.z));
+  if(t>0.0 && t<end && t<depth){
+    depth=t;
+    vec3 p=ro+rd*t;
+    float light=nearT.y>=max(nearT.x,nearT.z)?1.0:(nearT.x>nearT.z?0.72:0.86);
+    color=material*light*(0.95+0.10*noise(p*19.0));
+  }
+}
+vec3 interior(vec3 d, bool theater){
+  vec3 ro=vec3(0.0,1.55,0.0);
+  vec3 boxLo=vec3(-5.5,0.0,-7.5), boxHi=vec3(5.5,3.6,5.0);
+  vec3 safeD=vec3(abs(d.x)<0.0001?0.0001:d.x,abs(d.y)<0.0001?0.0001:d.y,abs(d.z)<0.0001?0.0001:d.z);
+  vec3 t=max((boxLo-ro)/safeD,(boxHi-ro)/safeD);
+  float hit=min(t.x,min(t.y,t.z));
+  vec3 p=ro+d*hit;
+  bool floorHit=t.y<=t.x && t.y<=t.z && d.y<0.0;
+  bool ceilHit=t.y<=t.x && t.y<=t.z && d.y>=0.0;
+  bool front=t.z<=t.x && t.z<=t.y && d.z<0.0;
+  bool side=t.x<t.y && t.x<t.z;
+  vec3 c;
+  if(floorHit){
+    float fine=noise(vec3(p.x*1.5,p.z*22.0,7.0));
+    float seam=smoothstep(0.015,0.032,min(fract(p.x*2.4),1.0-fract(p.x*2.4)));
+    float daylight=exp(-0.10*dot(p.xz-vec2(-2.4,-3.0),p.xz-vec2(-2.4,-3.0)));
+    if(theater) {
+      c=vec3(0.045,0.048,0.058)*(0.7+0.25*fine);
+      float aisle=1.0-smoothstep(0.025,0.055,abs(abs(p.x)-2.85));
+      c+=vec3(0.16,0.095,0.035)*aisle*0.7;
+    } else {
+      c=vec3(0.38,0.29,0.21)*(0.78+0.34*fine)*(0.8+0.2*seam);
+      c*=0.75+0.45*daylight;
+    }
+  } else if(ceilHit){
+    c=theater?vec3(0.055,0.061,0.075):vec3(0.68,0.70,0.68);
+    float line=1.0-smoothstep(0.028,0.07,abs(abs(p.x)-3.9));
+    float ends=rectMask(p.xz,vec2(-5.0,-6.5),vec2(5.0,3.9));
+    c+=line*ends*(theater?vec3(0.24,0.16,0.07):vec3(0.26,0.24,0.19));
+    c*=0.85+0.15*noise(p*0.9);
+    if(!theater){
+      float skylight=rectMask(p.xz,vec2(-1.9,-5.7),vec2(1.9,-1.8));
+      float beam=1.0-smoothstep(0.035,0.08,abs(p.x));
+      c=mix(c,mix(vec3(0.46,0.65,0.77),vec3(0.14,0.12,0.10),beam),skylight);
+    }
+  } else {
+    float u=side?p.z:p.x;
+    vec2 uv=vec2(u,p.y);
+    float lower=smoothstep(0.05,0.18,p.y);
+    float upper=1.0-smoothstep(3.38,3.60,p.y);
+    if(theater){
+      float slat=smoothstep(0.07,0.16,fract(u*4.0));
+      c=vec3(0.075,0.087,0.11)*(0.66+0.34*slat)*(0.7+0.3*lower*upper);
+      c+=vec3(0.22,0.12,0.045)*exp(-abs(p.y-0.18)*18.0)*0.7;
+      if(front){
+        float frame=rectMask(uv,vec2(-4.5,0.48),vec2(4.5,3.18));
+        float inset=rectMask(uv,vec2(-4.28,0.67),vec2(4.28,2.99));
+        c=mix(c,vec3(0.032,0.038,0.05),frame);
+        c=mix(c,vec3(0.075,0.084,0.10),inset);
+      }
+    } else {
+      c=vec3(0.64,0.57,0.49)*(0.78+0.22*lower*upper);
+      c*=0.96+0.04*noise(p*13.0);
+      if(front || side){
+        float window=rectMask(uv,vec2(-4.7,0.42),vec2(4.4,3.25));
+        vec3 landscape=beach(normalize(vec3(d.x,(p.y-1.55)*0.13,d.z)));
+        landscape=mix(landscape,vec3(0.78,0.82,0.82),0.20);
+        float mullion=1.0-smoothstep(0.016,0.055,abs(fract((u+4.5)/2.1)-0.5)*2.1);
+        float crossbar=1.0-smoothstep(0.02,0.06,abs(p.y-1.82));
+        landscape=mix(landscape,vec3(0.12,0.15,0.17),max(mullion,crossbar));
+        c=mix(c,landscape,window);
+      } else {
+        float slat=smoothstep(0.035,0.10,fract(u*3.8));
+        float panel=rectMask(uv,vec2(-5.0,0.3),vec2(4.6,3.22));
+        c=mix(c,vec3(0.30,0.22,0.16)*(0.76+0.24*slat),panel);
+      }
+    }
+  }
+  if(!theater){
+    float depth=hit;
+    // Sofa base, backrest, arms and cushions on the left.
+    loftBox(ro,safeD,vec3(-4.5,0.12,-4.9),vec3(-1.4,0.52,-3.8),vec3(0.53,0.45,0.35),depth,c);
+    loftBox(ro,safeD,vec3(-4.5,0.52,-4.95),vec3(-1.4,1.12,-4.62),vec3(0.69,0.60,0.49),depth,c);
+    loftBox(ro,safeD,vec3(-4.5,0.52,-4.62),vec3(-4.17,0.82,-3.8),vec3(0.62,0.53,0.43),depth,c);
+    loftBox(ro,safeD,vec3(-1.73,0.52,-4.62),vec3(-1.4,0.82,-3.8),vec3(0.62,0.53,0.43),depth,c);
+    for(int i=0;i<3;i++){
+      float x=-4.12+float(i)*0.79;
+      loftBox(ro,safeD,vec3(x,0.52,-4.57),vec3(x+0.75,0.65,-3.83),vec3(0.74,0.66,0.55),depth,c);
+    }
+    // Low wood table on the right, with four legs.
+    loftBox(ro,safeD,vec3(1.55,0.52,-4.85),vec3(3.65,0.65,-3.9),vec3(0.49,0.30,0.16),depth,c);
+    for(int i=0;i<4;i++){
+      float x=1.67+float(i%2)*1.73;
+      float z=-4.73+float(i/2)*0.58;
+      loftBox(ro,safeD,vec3(x,0.0,z),vec3(x+0.12,0.52,z+0.12),vec3(0.22,0.15,0.10),depth,c);
+    }
+  }
+  return c;
+}
 void main(){
   vec3 d;
   if(uThumb==1) d=normalize(vec3(vP.x*0.9,0.14-vP.y*0.62,-1.0));
   else { float az=vP.x*PI, el=vP.y*PI*0.5; d=vec3(sin(az)*cos(el),sin(el),-cos(az)*cos(el)); }
-  vec3 c = uKind==0?lake(d):uKind==1?moon(d):dunes(d);
+  vec3 c = uKind==5?interior(d,true):uKind==4?interior(d,false):beach(d);
   c = c/(1.0+max(c-0.85,0.0)); // soften highlights
   c += (hash(vec3(gl_FragCoord.xy,3.0))-0.5)/170.0; // break up color banding
   o = vec4(clamp(c*(uKind==1?1.0:0.86),0.0,1.0),1.0);

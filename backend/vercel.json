@@ -1,0 +1,7 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    { "source": "/ask", "destination": "/api/ask" },
+    { "source": "/speak", "destination": "/api/speak" }
+  ]
+}

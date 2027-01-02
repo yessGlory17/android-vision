@@ -41,8 +41,8 @@ class CameraFeed(
     private val busy = AtomicBoolean()
     private val worker = Executors.newSingleThreadExecutor()
     private var provider: ProcessCameraProvider? = null
-    private var passthrough = false
-    private var hands = false
+    @Volatile private var passthrough = false
+    @Volatile private var hands = false
     private var analysis: ImageAnalysis? = null
 
     val lock = Any()
@@ -53,7 +53,10 @@ class CameraFeed(
     // Worker thread only.
     private var landmarker: HandLandmarker? = null
     private var small: Bitmap? = null
-    private var lastDetect = 0L
+    @Volatile private var lastDetect = 0L
+    @Volatile var economical = false
+    @Volatile var handsSuspended = false
+    @Volatile var frameSerial = 0L; private set
     @Volatile private var lastHand = 0L
     private var external: Bitmap? = null
     private var handsFailed = false
@@ -119,9 +122,11 @@ class CameraFeed(
         this.analysis = analysis
         analysis.setAnalyzer(worker) { image ->
             image.use {
+                val detectNow = hands && this.hands && !handsSuspended && due()
+                if (!this.passthrough && !detectNow) return@use
                 store(it)
-                if (passthrough) onFrame()
-                if (hands && due()) frame?.let { f ->
+                if (passthrough && this.passthrough) onFrame()
+                if (detectNow) frame?.let { f ->
                     detect(f) { x, y, out, i ->
                         out[i] = (x * 2 - 1) * Environment.CAM_TAN_X
                         out[i + 1] = (1 - y * 2) * Environment.CAM_TAN_Y
@@ -147,6 +152,7 @@ class CameraFeed(
                 postTranslate(w / 2f, h / 2f)
             }
             Canvas(target).drawBitmap(source, m, null)
+            frameSerial++
         }
         source.recycle()
     }
@@ -155,13 +161,15 @@ class CameraFeed(
     private fun due(): Boolean {
         val now = SystemClock.uptimeMillis()
         val idle = now - lastHand
-        return now - lastDetect >= if (idle < 1500) 30 else if (idle < 4000) 60 else 140
+        val interval = if (economical) { if (idle < 1500) 50 else if (idle < 4000) 100 else 180 }
+            else { if (idle < 1500) 30 else if (idle < 4000) 60 else 140 }
+        return !handsSuspended && now - lastDetect >= interval
     }
 
     private var handPixels: java.nio.ByteBuffer? = null
 
     /** Whether a new hand image should be requested (rate limit and idle worker). */
-    fun wantsHands(): Boolean = due() && !busy.get()
+    fun wantsHands(): Boolean = !handsSuspended && due() && !busy.get()
 
     /** GL thread: buffer to fill if hands should be detected, otherwise null. */
     fun handBuffer(w: Int, h: Int): java.nio.ByteBuffer? {
@@ -198,6 +206,17 @@ class CameraFeed(
         if (!ok) busy.set(false)
     }
 
+    /** Reset the failed detector on its owning worker; never create concurrent detectors. */
+    fun retryHands() {
+        runCatching { worker.execute {
+            runCatching { landmarker?.close() }
+            landmarker = null
+            handsFailed = false
+            lastDetect = 0L
+            pinch.reset()
+        } }
+    }
+
     fun handsStopped() {
         runCatching { worker.execute { pinch.reset() } }
     }
@@ -205,7 +224,7 @@ class CameraFeed(
     private fun detect(source: Bitmap, project: (Float, Float, FloatArray, Int) -> Unit) {
         val now = SystemClock.uptimeMillis()
         lastDetect = now
-        if (handsFailed) return
+        if (handsFailed || handsSuspended) return
         // An already small image is passed as is, keeping its aspect ratio.
         val target = if (source.width <= DETECT_W) source else
             (small ?: Bitmap.createBitmap(DETECT_W, DETECT_H, Bitmap.Config.ARGB_8888).also { small = it }).also {

@@ -102,10 +102,16 @@ class CoreTest {
         assertEquals(Level.CRITICAL, ThermalGuard.classify(0, 47f, Level.HOT))
     }
 
-    @Test fun homeGridIsHoneycomb() {
+    @Test fun homeGridIsSymmetricFourByThree() {
         val slots = (0 until Scene.PER_PAGE).map(Scene::slot)
-        assertEquals(13, slots.toSet().size)
-        assertEquals(0f to 0f, slots[6])
+        assertEquals(12, slots.toSet().size)
+        assertEquals(4, slots.map { it.first }.distinct().size)
+        assertEquals(3, slots.map { it.second }.distinct().size)
         assertEquals(0f, slots.map { it.first }.sum(), 1e-4f)
+        for (row in slots.chunked(4)) {
+            assertEquals(0f, row.map { it.first }.sum(), 1e-4f)
+            for (i in 1 until row.size)
+                assertTrue(row[i].first-row[i-1].first >= LauncherGrid.WIDTH)
+        }
     }
 }
